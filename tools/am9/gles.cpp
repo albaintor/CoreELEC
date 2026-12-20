@@ -4,6 +4,15 @@
 #include <iostream>
 #include <cstdio>
 #include <cassert>
+static int pattern(int x,int y,int step,int speed,int mode)
+{
+ int shift=step*speed;
+ if(mode==0 && x>=86+shift && x<198+shift && y>=23 && y<158)
+   return ((x-shift+2*y)/7)%2 ? 214:166;
+ int u=x+512-(mode==1?shift:0);
+ if(mode==2)y+=512-shift;
+ return 35+(u*5+y*3)%48+((u/23+y/11)%2)*23;
+}
 int main(int argc,char** argv){
 auto d=eglGetDisplay(EGL_DEFAULT_DISPLAY);
 assert(eglInitialize(d,nullptr,nullptr));
@@ -62,5 +71,39 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  }
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
+}
+for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
+ const int w=320,h=180;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ for(int i=0;i<2;++i){
+   frames[i].serial=11+i;
+   for(int p=0;p<3;++p){
+     int s=p?2:1;
+     data[i][p].assign(w*h/s/s,128);
+     frames[i].plane[p]=data[i][p].data();frames[i].stride[p]=w/s;
+   }
+   for(int y=0;y<h;++y)for(int x=0;x<w;++x)data[i][0][w*y+x]=pattern(x,y,5*i,sp,mode);
+ }
+ int error=0,ghost=0,n=0;
+ for(int k=1;k<5;++k){
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,1,2,k*.2f,argv[1],ids));
+   GLuint repeat[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,1,2,k*.2f,argv[1],repeat));
+   for(int plane=0;plane<3;plane++)assert(ids[plane]==repeat[plane]);
+   glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+   std::vector<uint8_t> pix(w*h*4);
+   glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pix.data());
+   assert(glGetError()==GL_NO_ERROR);
+   for(int y=8;y<h-8;y++)for(int x=24;x<w-24;x++){
+     int diff=abs(int(pix[(y*w+x)*4])-pattern(x,y,k,sp,mode));
+     error+=diff;ghost+=diff>60;n++;
+   }
+ }
+ assert(double(error)/n < (mode==2?6.0:16.0));
+ assert(ghost<1300);
+ std::cout<<"Balanced step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
+ gpu.Clear();
 }
 }

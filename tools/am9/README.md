@@ -28,7 +28,7 @@ En lecture, vérifier le journal avec la commande suivante.
 grep -E 'AM9 (VPU|MEMC|GLES|RIFE)' /storage/.kodi/temp/kodi.log | tail -20
 ```
 
-La ligne AM9 VPU selection donne les dimensions communiquées par le démultiplexeur. Le pilote accepte les tampons alignés sur 16 pixels jusqu’à 1088 lignes. Il retire le remplissage de chaque œil lorsque les dimensions visibles sont plus petites. AM9 GLES interpolation active signale la première soumission interpolée. La mesure interpolated submissions/s exclut les images source et ne mesure pas la cadence HDMI.
+La ligne AM9 VPU selection donne les dimensions communiquées par le démultiplexeur. Le pilote accepte les tampons alignés sur 16 pixels jusqu’à 1088 lignes. Il retire le remplissage de chaque œil lorsque les dimensions visibles sont plus petites. AM9 GLES ready signale une première soumission. Toutes les cinq secondes, submitted/s compte les images distinctes envoyées au rendu et interpolated/s les images intermédiaires seules. Les champs gaps>25ms et maxGap repèrent les irrégularités de soumission. Ces mesures ne garantissent pas la cadence HDMI. Pour une source de 23,976 i/s, viser environ 59,94 soumissions/s et peu d’intervalles supérieurs à 25 ms hors pause, saut et changement de fréquence.
 
 La ligne AM9 VPU GE2D active confirme le transfert d’une image. Pour un MKV MVC 1080p, attendre 3840x1080 et views=2. Pour un SBS déjà assemblé, views=1 décrit la surface décodée unique. La moyenne mesure les appels qui ont retourné une image, y compris GE2D et la copie. Elle exclut le temps passé à attendre les données et le rendu GPU. En cas d’échec, AM9 VPU capture failed annonce une tentative de reprise logicielle avec les derniers paquets conservés. Une coupure est possible jusqu’à la prochaine image clé.
 
@@ -44,7 +44,7 @@ Sur un panoramique, comparer les profils sur le même plan. Vérifier les contou
 
 - Sources SDR progressives de 23 à 30 i/s environ, 8 bits 4:2:0, H.264, HEVC et MPEG-2. Limite de 1920 × 1080 en 2D, 3840 × 1080 pour une source déjà identifiée SBS.
 - MVC sur piste AVC avec avcC et paramètres de la vue dépendante, notamment mvcC. Pas de prise en charge MEMC des ISO, du MVC Annex B, des sources protégées, des entrées via fournisseur externe, du HDR ou des films UHD 2D.
-- Fast, Balanced et Detail calculent les vecteurs par blocs de 32, 24 ou 16 pixels en OpenGL ES 3. Les textures YUV et le champ de mouvement sont réutilisés pour plusieurs instants.
+- Fast et Detail utilisent des blocs de 32 et 16 pixels. Balanced adapte le principe de recherche à deux échelles de Home Media Catalog à OpenGL ES 3. Une grille de 32 pixels fournit les candidats, puis une grille de 16 pixels compare les mouvements voisins. La confiance et le choix de mélange sont partagés par les trois plans YUV. Les textures YUV et le champ de mouvement sont réutilisés pour plusieurs instants.
 - Ultimate utilise le réseau RIFE 4.6 à 128 × 64 par œil, à mi-intervalle. Les vecteurs et le masque sont adaptés aux autres instants avant reconstruction à la résolution de la source. Cette approximation réduit le coût et peut perdre des détails. Le temps réel sur Mali-G310 reste à vérifier. Les poids sont installés dans /usr/share/kodi/am9/flownet.bin. Si le réseau échoue, vérifier dans kodi.log le retour à Fast. En cas d’échec GLES, les images source sont répétées.
 - Les deux options sur Off rétablissent le choix normal du décodeur et de la fréquence à la prochaine ouverture. Revenir au mode automatique du projecteur si le SBS était forcé.
 - Audio et sous-titres suivent les chemins Kodi existants. La duplication des sous-titres et menus dans les deux vues SBS n'est pas implémentée. Si une vidéo saccade ou ne démarre pas, désactiver le niveau correspondant puis relancer.
@@ -66,7 +66,7 @@ c++ -std=c++20 -O2 -I"$V/../../VideoRenderers" tools/am9/gles.cpp -lGLESv2 -lEGL
 EGL_PLATFORM=surfaceless /tmp/am9-gles "$R/models/rife-v4.6/flownet.bin"
 ```
 
-La mire contrôle les plans YUV et la séparation des deux yeux. Elle ne mesure pas le débit réel de la box.
+La mire contrôle les plans YUV, la séparation des deux yeux, le réaffichage et les erreurs sur des objets mobiles et des panoramiques horizontaux et verticaux de 5 à 30 pixels par intervalle. Elle ne mesure pas le débit réel de la box.
 
 Pour tester les dimensions, les index, le refus des surfaces protégées et l’ordre des yeux sur l’hôte, définir D sur le répertoire common_drivers/drivers/media/video_processor/video_dev après application du patch. Le simulateur remplace GE2D et les fonctions du noyau.
 

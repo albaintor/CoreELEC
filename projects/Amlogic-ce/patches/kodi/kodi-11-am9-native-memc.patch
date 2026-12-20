@@ -97,10 +97,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..3adb2aa
+index 0000000..e8b0e0e
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,400 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -220,6 +220,7 @@ index 0000000..3adb2aa
 +    auto* aml=static_cast<CAMLVideoBuffer*>(raw.videoBuffer);
 +    if (!aml->m_amlCodec) return Fallback(-ENODEV);
 +    b.SetParams(raw);
++    b.am9.quality=level;
 +    b.iWidth=inputWidth*(mvc ? 2 : 1);
 +    b.iHeight=inputHeight;
 +    b.pixelFormat=AV_PIX_FMT_YUV420P;
@@ -286,7 +287,8 @@ index 0000000..3adb2aa
 +    if (software) software->SetSpeed(value);
 +  }
 +  bool IsAM9Memc() const override { return true; }
-+  unsigned GetAllowedReferences() override {return 4;}
++  // Buffer two complete source intervals, including a 3+2 output cycle.
++  unsigned GetAllowedReferences() override {return 6;}
 +  bool Open(CDVDStreamInfo& h,CDVDCodecOptions& options) override
 +  {
 +    level=Level(h);
@@ -960,10 +962,10 @@ index 1d4f89f..dfc62ec 100644
        switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
 new file mode 100644
-index 0000000..d31a146
+index 0000000..8b6ebd9
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,150 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <GLES3/gl3.h>
@@ -979,7 +981,7 @@ index 0000000..d31a146
 +{
 +struct State
 +{
-+  GLint program{}, fbo{}, active{}, unpack{}, row{}, viewport[4]{}, bindings[8]{}, samplers[8]{};
++  GLint program{}, fbo{}, active{}, unpack{}, row{}, viewport[4]{}, bindings[5]{}, samplers[5]{};
 +  GLint skipX{},skipY{},pbo{};
 +  GLboolean mask[4]{};
 +  static constexpr GLenum caps[]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE,GL_STENCIL_TEST,GL_DITHER};
@@ -999,7 +1001,7 @@ index 0000000..d31a146
 +    if(skipY) glPixelStorei(GL_UNPACK_SKIP_ROWS,0);
 +    glGetIntegerv(GL_VIEWPORT,viewport);
 +    glGetBooleanv(GL_COLOR_WRITEMASK,mask);
-+    for(int i=0;i<8;i++)
++    for(int i=0;i<5;i++)
 +    {
 +      glActiveTexture(GL_TEXTURE0+i);
 +      glGetIntegerv(GL_TEXTURE_BINDING_2D,&bindings[i]);
@@ -1013,7 +1015,7 @@ index 0000000..d31a146
 +  }
 +  ~State()
 +  {
-+    for(int i=0;i<8;i++)
++    for(int i=0;i<5;i++)
 +    {
 +      glActiveTexture(GL_TEXTURE0+i);
 +      glBindTexture(GL_TEXTURE_2D,bindings[i]);
@@ -1090,22 +1092,36 @@ index 0000000..d31a146
 +    glBindTexture(GL_TEXTURE_2D,t.id);
 +    glUniform1i(Loc(name),i);
 +  }
-+  bool Draw(const Tex& dst,int x=0,int width=0) const
++  bool Draw(const Tex& dst,int x=0,int width=0,GLuint second=0) const
 +  {
 +    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dst.id,0);
-+    if(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return false;
-+    glViewport(x,0,width?width:dst.w,dst.h);
-+    glDrawArrays(GL_TRIANGLES,0,3);
-+    return true;
++    const GLenum targets[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
++    if(second)
++    {
++      glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,GL_TEXTURE_2D,second,0);
++      glDrawBuffers(2,targets);
++    }
++    const bool ready=glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
++    if(ready)
++    {
++      glViewport(x,0,width?width:dst.w,dst.h);
++      glDrawArrays(GL_TRIANGLES,0,3);
++    }
++    if(second)
++    {
++      glDrawBuffers(1,targets);
++      glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,GL_TEXTURE_2D,0,0);
++    }
++    return ready;
 +  }
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..1baa262
+index 0000000..f0df230
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,393 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1121,11 +1137,14 @@ index 0000000..1baa262
 +    uint8_t* plane[3]{};
 +    int stride[3]{};
 +  };
-+  Tex src[2][3],output[3],flow;
-+  uint64_t keys[2]{},fieldA{},fieldB{};
++  // Keep the previous pair resident while the next source is uploaded.
++  Tex src[3][3],output[3],flow,clean;
++  int nextSlot{};
++  float cachedPhase{-1.0f};
++  uint64_t keys[3]{},fieldA{},fieldB{};
 +  int width{},height{},views{},level{};
 +  GLuint fbo{};
-+  Pass search,warp;
++  Pass search,warp,filter;
 +  Rife net;
 +  std::string error;
 +  bool failed{},rifeReady{},reportedPrior{};
@@ -1133,7 +1152,8 @@ index 0000000..1baa262
 +  uint64_t lastId{};
 +  float lastPhase{};
 +  double start{},last{};
-+  unsigned count{};
++  unsigned count{},total{},late{};
++  double maxGap{};
 +  const char* stage{};
 +  static GLenum Drain()
 +  {
@@ -1153,11 +1173,13 @@ index 0000000..1baa262
 +  {
 +    for(auto& set:src)for(auto& t:set)t.Clear();
 +    for(auto& t:output)t.Clear();
-+    flow.Clear();net.Clear();search.Clear();warp.Clear();
++    clean.Clear();filter.Clear();flow.Clear();net.Clear();search.Clear();warp.Clear();
 +    if(fbo)glDeleteFramebuffers(1,&fbo);
-+    fbo=0;keys[0]=keys[1]=fieldA=fieldB=0;
++    fbo=0;keys[0]=keys[1]=keys[2]=fieldA=fieldB=0;
++    nextSlot=0;cachedPhase=-1.0f;
 +    failed=rifeReady=reportedPrior=false;
-+    lastId=count=0;
++    lastId=count=total=late=0;
++    maxGap=0;
 +    start=last=0;
 +    error.clear();
 +  }
@@ -1174,7 +1196,7 @@ index 0000000..1baa262
 +      // Kodi's planar shader samples Y.r, U.g and V.a.
 +      if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
 +    }
-+    const int block=quality==1?32:quality==3?16:24;
++    const int block=quality==3?16:32;
 +    flow.Init(((w/eyes+block-1)/block)*eyes,(h+block-1)/block,GL_RGBA8);
 +    if(!Check("texture allocation"))return false;
 +    if(!search.Init(R"(
@@ -1187,12 +1209,16 @@ index 0000000..1baa262
 +const vec2 offsets[12]=vec2[12](
 + vec2(-19,-3),vec2(-13,6),vec2(-9,-7),vec2(-5,1),vec2(-2,9),vec2(0,-2),
 + vec2(3,4),vec2(6,-6),vec2(9,8),vec2(12,-1),vec2(16,-9),vec2(20,3));
++const vec2 balancedOffsets[12]=vec2[12](
++ vec2(-13,6),vec2(6,-6),vec2(-5,-7),vec2(0,-2),vec2(3,4),vec2(-9,1),
++ vec2(12,-1),vec2(9,8),vec2(-19,-3),vec2(-2,9),vec2(16,-9),vec2(20,3));
 +vec2 ref[12];
 +float cost(vec2 p,vec2 v){
 + float e=0.;
 + for(int i=0;i<12;i++){
 +   if(i>=6 && level==1)break;
-+   vec2 q=p+offsets[i];
++   if(i>=8 && level==2)break;
++   vec2 q=p+(level==2?balancedOffsets[i]:offsets[i]);
 +   vec2 diff=abs(ref[i]-vec2(luma(b,q+v),luma(a,q-v)));
 +   e+=dot(min(diff,vec2(.24)),vec2(1.));
 + }
@@ -1205,12 +1231,33 @@ index 0000000..1baa262
 + vec2 v=vec2(0.);float best=0.;
 + for(int i=0;i<12;i++){
 +   if(i>=6 && level==1)break;
-+   vec2 q=p+offsets[i];
++   if(i>=8 && level==2)break;
++   vec2 q=p+(level==2?balancedOffsets[i]:offsets[i]);
 +   ref[i]=vec2(luma(a,q),luma(b,q));
 +   best+=2.*min(abs(ref[i].x-ref[i].y),.24);
 + }
 + if(best>.02){
-+   if(level>1)for(int i=-4;i<=4;i++){
++   if(level==2){
++     float bestSeed=best;
++     vec2 seed=vec2(0.);
++     for(int axis=0;axis<2 && bestSeed>.01;axis++)
++     for(int i=1;i<=32 && bestSeed>.005;++i){
++       for(int j=-1;j<=1;j+=2){
++         vec2 d=axis==1?vec2(0.,float(i*j)):vec2(float(i*j),0.);
++         float e=0.;
++         for(int k=0;k<2;k++){
++           vec2 q=p+balancedOffsets[2*k];
++           e+=min(abs(ref[2*k].x-luma(b,q+d)),.24);
++           e+=min(abs(ref[2*k+1].y-luma(a,p+balancedOffsets[2*k+1]-d)),.24);
++         }
++         e+=.00005*float(i);
++         if(e<bestSeed){bestSeed=e;seed=d;}
++       }
++     }
++     float trial=cost(p,seed);
++     if(trial<best){best=trial;v=seed;}
++   }
++   if(level==3)for(int i=-4;i<=4;i++){
 +     if(i==0)continue;
 +     vec2 d=vec2(float(i)*8.,0.);
 +     float e=cost(p,d);if(e<best){best=e;v=d;}
@@ -1218,22 +1265,83 @@ index 0000000..1baa262
 +   const vec2 dirs[4]=vec2[4](vec2(-1,0),vec2(1,0),vec2(0,-1),vec2(0,1));
 +   for(int k=16;k>0;k/=2){
 +     if(best<.005)break;
++     if(level==2 && k>4)continue;
 +     vec2 prev=v;
 +     for(int i=0;i<4;i++){
-+       if(level==2 && i<2 && k>=8 && prev.y==0.)continue;
++
 +       vec2 d=prev+dirs[i]*float(k);
 +       float e=cost(p,d);if(e<best){best=e;v=d;}
 +     }
 +   }
 + }
-+ result=(vec4(v,-v)+128.)/255.;
++ if(level==2)result=vec4((v+128.)/255.,1.-smoothstep(.2,2.4,best),min(best/3.84,1.));
++ else result=(vec4(v,-v)+128.)/255.;
 +})",error))return false;
++    if(quality==2)
++    {
++      // HMC's coarse/fine flow and confidence weighting adapted to GLES.
++      // Refine once at half block spacing, sharing visibility across Y/U/V.
++      clean.Init(flow.w*2,flow.h*2,GL_RGBA8);
++      if(!filter.Init(R"(
++uniform sampler2D field,a,b;
++uniform int eyes;
++out vec4 result;
++vec2 low,high,scale;
++vec2 score(vec2 uv,vec2 v){
++ vec2 e=vec2(0.);
++ const vec2 taps[4]=vec2[4](vec2(-4,-2),vec2(-1,4),vec2(2,-4),vec2(4,2));
++ for(int i=0;i<4;i++){
++   vec2 p=uv+taps[i]*scale;
++   vec2 from=clamp(p-v*.5*scale,low,high);
++   vec2 to=clamp(p+v*.5*scale,low,high);
++   float d=abs(textureLod(a,from,0.).r-textureLod(b,to,0.).r);
++   e+=vec2(min(d,.24),d)*.25;
++ }
++ return e;
++}
++void main(){
++ ivec2 dim=textureSize(field,0);
++ vec2 center=gl_FragCoord.xy*.5,uv=center/vec2(dim);
++ int w=dim.x/eyes,x0=int(center.x)/w*w;
++ ivec2 lo=ivec2(x0,0),hi=ivec2(x0+w-1,dim.y-1);
++ scale=1./vec2(textureSize(a,0));
++ low=vec2(lo)/vec2(dim)+.5*scale;
++ high=vec2(hi+1)/vec2(dim)-.5*scale;
++ ivec2 origin=ivec2(floor(center-.5));
++ vec2 v=vec2(0.);
++ vec2 err=score(uv,v);
++ float nativeDiff=err.y,best=err.x;
++ float confidence=1.;
++ vec2 anchor=texelFetch(field,ivec2(center),0).xy*255.-128.;
++ if(nativeDiff>.006){
++   for(int i=0;i<4;i++){
++     ivec2 cell=clamp(origin+ivec2(i&1,i>>1),lo,hi);
++     vec4 n=texelFetch(field,cell,0);
++     vec2 candidate=round(n.xy*255.-128.);
++     if(length(candidate-v)<.5 || n.z<.08)continue;
++     vec2 delta=vec2(cell)+.5-center;
++     float agreement=1.-smoothstep(.8,2.8,length(candidate-anchor));
++     float weight=n.z*n.z/((1.+.65*dot(delta,delta))*(1.+4.*n.w));
++     vec2 test=score(uv,candidate);
++     float cost=test.x+.003*(1.-weight)+.003*(1.-agreement);
++     if(cost<best){
++       v=candidate;best=cost;err=test;confidence=n.z;
++     }
++   }
++ }
++ float trust=confidence*(1.-smoothstep(.035,.16,err.y));
++ float fallback=.70*(1.-smoothstep(.07,.21,nativeDiff));
++ result=vec4((v+128.)/255.,trust,fallback);
++})",error))return false;
++    }
 +    if(!warp.Init(R"(
 +uniform sampler2D a,b,flow;
 +uniform vec2 size;
 +uniform float phase;
-+uniform int eyes,neural;
-+out vec4 color;
++uniform int eyes,neural,balanced,chroma;
++uniform sampler2D av,bv;
++layout(location=0) out vec4 color;
++layout(location=1) out vec4 other;
 +void main(){
 + vec2 dim=vec2(textureSize(a,0));
 + vec2 uv=gl_FragCoord.xy/dim;
@@ -1252,10 +1360,20 @@ index 0000000..1baa262
 + }else{
 +   vec4 f=texture(flow,clamp(uv,base+guard,end-guard));
 +   vec2 v=(f.xy-f.zw)*127.5/size;
++   if(balanced==1){
++     v=(f.xy*255.-128.)/size;
++     float nearer=step(.5,phase);
++     blend=mix(nearer,phase,mix(f.w,1.,f.z));
++   }
 +   da=-phase*v;db=(1.-phase)*v;
 + }
 + vec2 low=base+.5/dim,high=end-.5/dim;
-+ color=vec4(mix(texture(a,clamp(uv+da,low,high)).r,texture(b,clamp(uv+db,low,high)).r,blend));
++ vec2 ua=clamp(uv+da,low,high),ub=clamp(uv+db,low,high);
++ float x=texture(a,ua).r;
++ float y=texture(b,ub).r;
++ if(chroma==1)other=vec4(mix(texture(av,ua).r,texture(bv,ub).r,blend));
++
++ color=vec4(mix(x,y,blend));
 +})",error))return false;
 +    if(quality==4)
 +    {
@@ -1312,7 +1430,15 @@ index 0000000..1baa262
 +    if(!fbo && !Init(w,h,eyes,quality,model)){failed=true;return false;}
 +    if(!Check("GLES init"))return false;
 +    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbo);
-+    int i=keys[1]==a.serial || keys[0]==b.serial ? 1:0;
++    auto slot=[&](uint64_t id,uint64_t other)
++    {
++      for(int k=0;k<3;++k)if(keys[k]==id)return k;
++      if(keys[nextSlot]==other)nextSlot=(nextSlot+1)%3;
++      int k=nextSlot;
++      nextSlot=(nextSlot+1)%3;
++      return k;
++    };
++    int i=slot(a.serial,b.serial);
 +    if(!Upload(i,a)){error="Invalid source planes";return false;}
 +    if(!Check("source upload"))return false;
 +    if(phase<=.025f)
@@ -1325,23 +1451,38 @@ index 0000000..1baa262
 +      }
 +      return Check("source swizzle");
 +    }
-+    if(!Upload(1-i,b)){error="Invalid next planes";return false;}
++    int j=slot(b.serial,a.serial);
++    if(!Upload(j,b)){error="Invalid next planes";return false;}
 +    if(!Check("next upload"))return false;
++    if(fieldA==a.serial && fieldB==b.serial && cachedPhase==phase)
++    {
++      for(int p=0;p<3;p++)ids[p]=output[p].id;
++      return true;
++    }
 +    if(fieldA!=a.serial || fieldB!=b.serial)
 +    {
 +      stage=rifeReady ? "RIFE inference" : "motion search";
 +      if(rifeReady)
 +      {
 +        for(int eye=0;eye<eyes;eye++)
-+          if(!net.Infer(src[i],src[1-i],eye,eyes)){error="RIFE FP16 framebuffer failed";return false;}
++          if(!net.Infer(src[i],src[j],eye,eyes)){error="RIFE FP16 framebuffer failed";return false;}
 +      }
 +      else
 +      {
 +        search.Use();
-+        search.Bind("a",0,src[i][0]);search.Bind("b",1,src[1-i][0]);
++        search.Bind("a",0,src[i][0]);search.Bind("b",1,src[j][0]);
 +        glUniform2f(search.Loc("size"),w,h);glUniform2f(search.Loc("grid"),flow.w,flow.h);
 +        glUniform1i(search.Loc("eyes"),eyes);glUniform1i(search.Loc("level"),level);
 +        if(!search.Draw(flow))return false;
++        if(level==2)
++        {
++          filter.Use();
++          filter.Bind("field",0,flow);
++          filter.Bind("a",1,src[i][0]);
++          filter.Bind("b",2,src[j][0]);
++          glUniform1i(filter.Loc("eyes"),eyes);
++          if(!filter.Draw(clean))return false;
++        }
 +      }
 +      if(!Check(stage))return false;
 +      fieldA=a.serial;fieldB=b.serial;
@@ -1352,18 +1493,24 @@ index 0000000..1baa262
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
 +    glUniform1i(warp.Loc("neural"),rifeReady);
-+    for(int p=0;p<3;p++)
++    glUniform1i(warp.Loc("balanced"),level==2);
++    // U and V share coordinates, confidence and visibility. Render together.
++    warp.Bind("av",3,src[i][2]);warp.Bind("bv",4,src[j][2]);
++    for(int p=0;p<2;p++)
 +    {
-+      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[1-i][p]);
++      glUniform1i(warp.Loc("chroma"),p);
++      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
 +      for(int eye=0;eye<(rifeReady?eyes:1);++eye)
 +      {
-+        warp.Bind("flow",2,rifeReady?net.result[eye]:flow);
++        warp.Bind("flow",2,rifeReady?net.result[eye]:(level==2?clean:flow));
 +        int extent=output[p].w/(rifeReady?eyes:1);
-+        if(!warp.Draw(output[p],eye*extent,extent))return false;
++        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
 +      }
 +      if(!Check(stage))return false;
 +      ids[p]=output[p].id;
 +    }
++    ids[2]=output[2].id;
++    cachedPhase=phase;
 +    return true;
 +  }
 +};
@@ -1570,7 +1717,7 @@ index 0000000..b80b5c5
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..7c066d2 100644
+index 92b060b..f178799 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,8 @@
@@ -1617,7 +1764,7 @@ index 92b060b..7c066d2 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1198,102 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1198,111 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -1661,7 +1808,7 @@ index 92b060b..7c066d2 100644
 +        CLog::Log(LOGWARNING,"AM9 GLES pre-existing GL error {} before MEMC",m_am9->prior);
 +        m_am9->reportedPrior=true;
 +      }
-+      if (ok && meta.phase>0.025f &&
++      if (ok &&
 +          (meta.currentId!=m_am9->lastId || meta.phase!=m_am9->lastPhase))
 +      {
 +        auto& g=*m_am9;
@@ -1671,18 +1818,27 @@ index 92b060b..7c066d2 100644
 +        if (!g.start || now-g.last>1.0)
 +        {
 +          g.start=now;
-+          g.count=0;
-+          CLog::Log(LOGINFO,"AM9 GLES interpolation active level={} views={} {}x{}",quality,
++          g.total=g.count=g.late=0;
++          g.maxGap=0;
++          CLog::Log(LOGINFO,"AM9 GLES ready level={} views={} {}x{}",quality,
 +                    meta.views,slot.image.width,slot.image.height);
 +        }
-+        else if (now-g.start>=5.0)
++        else
 +        {
-+          CLog::Log(LOGINFO,"AM9 GLES level={} interpolated submissions/s={:.2f}",quality,
-+                    (g.count+1)/(now-g.start));
-+          g.start=now;
-+          g.count=0;
++          const double gap=(now-g.last)*1000.0;
++          g.maxGap=std::max(g.maxGap,gap);
++          if (gap>25.0) ++g.late;
++          ++g.total;
++          if (meta.phase>0.025f) ++g.count;
++          if (now-g.start>=5.0)
++          {
++            CLog::Log(LOGINFO,"AM9 GLES level={} submitted/s={:.2f} interpolated/s={:.2f} gaps>25ms={} maxGap={:.1f}ms",
++                      quality,g.total/(now-g.start),g.count/(now-g.start),g.late,g.maxGap);
++            g.start=now;
++            g.total=g.count=g.late=0;
++            g.maxGap=0;
++          }
 +        }
-+        else ++g.count;
 +        g.last=now;
 +      }
 +      return ok;
@@ -1749,3 +1905,57 @@ index f719b5a..80e0a68 100644
      bool loaded{false};
 
      AVColorPrimaries m_srcPrimaries;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index fc0b886..659937e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -130,6 +130,12 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
+ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
+ {
+
++  // AM9 returns VPU frames as DONE. No amvideo presentation will open
++  // the usual switch gate. The first GLES pair is our readiness signal.
++  if (picture.am9.future)
++    m_am9Gles = true;
++  else if (!picture.am9.quality)
++    m_am9Gles = false;
+   if (m_amdv_wait_delay == -1)
+     m_amdv_wait_delay = aml_amdv_wait(picture.hdrType);
+
+@@ -188,6 +194,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+   {
+     std::unique_lock lock(m_statelock);
+     m_picture.SetParams(picture);
++    m_picture.am9.future.reset();
+     m_fps = fps;
+     m_orientation = orientation;
+     m_NumberBuffers  = buffers;
+@@ -644,6 +651,7 @@ void CRenderManager::UnInit()
+   m_clockSync.Reset();
+   m_dvdClock.GetVsyncPhase().SetPhasePeriod(0);
+   m_picture.Reset();
++  m_am9Gles = false;
+   m_bRenderGUI = false;
+   CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
+
+@@ -1130,7 +1138,7 @@ void CRenderManager::UpdateResolution()
+
+ bool CRenderManager::IsSwitchGateOpen() const
+ {
+-  return !CServiceBroker::GetDataCacheCore().IsVideoHwDecoder() || aml_video_started() ||
++  return m_am9Gles || !CServiceBroker::GetDataCacheCore().IsVideoHwDecoder() || aml_video_started() ||
+          std::chrono::system_clock::now() - m_videostarted > std::chrono::seconds(m_render_timeout);
+ }
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 1fbe01c..1a62c1e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -220,6 +220,7 @@ protected:
+   mutable CCriticalSection m_statelock;
+   CCriticalSection m_presentlock;
+   CCriticalSection m_datalock;
++  std::atomic_bool m_am9Gles{false};
+   std::atomic_bool m_bTriggerUpdateResolution{false};
+   bool m_bRenderGUI = true;
+   bool m_renderedDebugOverlay = false;
