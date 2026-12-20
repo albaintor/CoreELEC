@@ -1122,10 +1122,10 @@ index 0000000..8b6ebd9
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..7582176
+index 0000000..365efe8
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,419 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1143,14 +1143,14 @@ index 0000000..7582176
 +  };
 +  // Keep the previous pair resident while the next source is uploaded.
 +  // Alternate reconstruction targets while Kodi samples the previous image.
-+  Tex src[3][3],targets[2][3],flow,clean;
++  Tex src[3][3],targets[2][3],flow,clean,seeds;
 +  int writeIndex{};
 +  int nextSlot{};
 +  float cachedPhase{-1.0f};
 +  uint64_t keys[3]{},fieldA{},fieldB{};
 +  int width{},height{},views{},level{};
 +  GLuint fbo{};
-+  Pass search,warp,filter;
++  Pass search,warp,filter,scan;
 +  Rife net;
 +  std::string error;
 +  bool failed{},rifeReady{},reportedPrior{};
@@ -1190,6 +1190,7 @@ index 0000000..7582176
 +  {
 +    for(auto& set:src)for(auto& t:set)t.Clear();
 +    for(auto& set:targets)for(auto& t:set)t.Clear();
++    seeds.Clear();scan.Clear();
 +    clean.Clear();filter.Clear();flow.Clear();net.Clear();search.Clear();warp.Clear();
 +    if(fbo)glDeleteFramebuffers(1,&fbo);
 +    fbo=0;keys[0]=keys[1]=keys[2]=fieldA=fieldB=0;
@@ -1216,28 +1217,56 @@ index 0000000..7582176
 +        if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
 +      }
 +    }
-+    const int block=32;
++    const int block=quality==1?64:32;
 +    flow.Init(((w/eyes+block-1)/block)*eyes,(h+block-1)/block,GL_RGBA8);
 +    if(!Check("texture allocation"))return false;
-+    if(!search.Init(R"(
++    if(quality!=4)
++    {
++      // Split the 128 candidate offsets into eight independent 16-step lanes.
++      seeds.Init(flow.w*8,flow.h,GL_RGBA8,GL_NEAREST);
++      const std::string common=R"(
 +uniform sampler2D a,b;
 +uniform vec2 size,grid;
-+uniform int eyes,level;
++uniform int eyes;
 +out vec4 result;
 +vec2 lo,hi;
 +float luma(sampler2D s,vec2 p){return textureLod(s,clamp(p,lo,hi)/size,0.).r;}
-+const vec2 offsets[12]=vec2[12](
-+ vec2(-19,-3),vec2(-13,6),vec2(-9,-7),vec2(-5,1),vec2(-2,9),vec2(0,-2),
-+ vec2(3,4),vec2(6,-6),vec2(9,8),vec2(12,-1),vec2(16,-9),vec2(20,3));
-+const vec2 balancedOffsets[12]=vec2[12](
++const vec2 balancedOffsets[8]=vec2[8](
 + vec2(-13,6),vec2(6,-6),vec2(-5,-7),vec2(0,-2),vec2(3,4),vec2(-9,1),
-+ vec2(12,-1),vec2(9,8),vec2(-19,-3),vec2(-2,9),vec2(16,-9),vec2(20,3));
++ vec2(12,-1),vec2(9,8));
++)";
++      if(!scan.Init((common+R"(
++void main(){
++ ivec2 cell=ivec2(gl_FragCoord.xy);
++ int lane=cell.x%8;
++ vec2 p=(vec2(cell.x/8,cell.y)+.5)*size/grid;
++ float ew=size.x/float(eyes);
++ lo=vec2(floor(p.x/ew)*ew,0.)+.5;hi=lo+vec2(ew,size.y)-1.;
++ vec2 dir=lane<4?vec2(1,0):vec2(0,1);
++ if((lane&1)==0)dir=-dir;
++ vec4 ref=vec4(luma(a,p+balancedOffsets[0]),luma(b,p+balancedOffsets[1]),
++               luma(a,p+balancedOffsets[2]),luma(b,p+balancedOffsets[3]));
++ float best=2.;
++ vec2 seed=vec2(0.);
++ for(int i=1;i<=16;i++){
++   float stepSize=float(i+((lane&2)*8));
++   vec2 d=dir*stepSize;
++   vec4 other=vec4(luma(b,p+balancedOffsets[0]+d),luma(a,p+balancedOffsets[1]-d),
++                   luma(b,p+balancedOffsets[2]+d),luma(a,p+balancedOffsets[3]-d));
++   float e=dot(min(abs(other-ref),vec4(.24)),vec4(1.))+.00005*stepSize;
++   if(e<best){best=e;seed=d;}
++ }
++ result=vec4((seed+128.)/255.,0.,1.);
++})").c_str(),error))return false;
++      if(!search.Init((common+R"(
++uniform int level;
++uniform sampler2D candidates;
 +vec2 ref[8];
 +float cost(vec2 p,vec2 v){
 + float e=0.;
 + for(int i=0;i<8;i++){
 +   if(i>=6 && level==1)break;
-+   vec2 q=p+(level>=2?balancedOffsets[i]:offsets[i]);
++   vec2 q=p+balancedOffsets[i];
 +   vec2 diff=abs(ref[i]-vec2(luma(b,q+v),luma(a,q-v)));
 +   e+=dot(min(diff,vec2(.24)),vec2(1.));
 + }
@@ -1250,51 +1279,33 @@ index 0000000..7582176
 + vec2 v=vec2(0.);float best=0.;
 + for(int i=0;i<8;i++){
 +   if(i>=6 && level==1)break;
-+   vec2 q=p+(level>=2?balancedOffsets[i]:offsets[i]);
++   vec2 q=p+balancedOffsets[i];
 +   ref[i]=vec2(luma(a,q),luma(b,q));
 +   best+=2.*min(abs(ref[i].x-ref[i].y),.24);
 + }
 + if(best>.02){
-+   if(level>=2){
-+     float bestSeed=best;
-+     vec2 seed=vec2(0.);
-+     for(int axis=0;axis<2 && bestSeed>.01;axis++)
-+     for(int i=1;i<=32 && bestSeed>.005;++i){
-+       for(int j=-1;j<=1;j+=2){
-+         vec2 d=axis==1?vec2(0.,float(i*j)):vec2(float(i*j),0.);
-+         float e=0.;
-+         for(int k=0;k<2;k++){
-+           vec2 q=p+balancedOffsets[2*k];
-+           e+=min(abs(ref[2*k].x-luma(b,q+d)),.24);
-+           e+=min(abs(ref[2*k+1].y-luma(a,p+balancedOffsets[2*k+1]-d)),.24);
-+         }
-+         e+=.00005*float(i);
-+         if(e<bestSeed){bestSeed=e;seed=d;}
-+       }
-+     }
++   ivec2 base=ivec2(gl_FragCoord.xy)*ivec2(8,1);
++   for(int lane=0;lane<8;lane++){
++     vec2 seed=round(texelFetch(candidates,base+ivec2(lane,0),0).xy*255.-128.);
 +     float trial=cost(p,seed);
 +     if(trial<best){best=trial;v=seed;}
 +   }
 +   const vec2 dirs[4]=vec2[4](vec2(-1,0),vec2(1,0),vec2(0,-1),vec2(0,1));
-+   for(int k=16;k>0;k/=2){
++   for(int k=level==1?2:4;k>0;k/=2){
 +     if(best<.005)break;
-+     if(level>=2 && k>4)continue;
 +     vec2 prev=v;
 +     for(int i=0;i<4;i++){
-+
 +       vec2 d=prev+dirs[i]*float(k);
 +       float e=cost(p,d);if(e<best){best=e;v=d;}
 +     }
 +   }
 + }
-+ if(level>=2)result=vec4((v+128.)/255.,1.-smoothstep(.2,2.4,best),min(best/3.84,1.));
-+ else result=(vec4(v,-v)+128.)/255.;
-+})",error))return false;
-+    if(quality==2 || quality==3)
-+    {
++ result=vec4((v+128.)/255.,1.-smoothstep(.2,2.4,best),min(best/3.84,1.));
++})").c_str(),error))return false;
 +      // HMC's coarse/fine flow and confidence weighting adapted to GLES.
-+      // Refine once at half or third block spacing, sharing visibility across Y/U/V.
-+      clean.Init(flow.w*quality,flow.h*quality,GL_RGBA8);
++      // Fast shares a 64px search across sixteen local visibility decisions.
++      const int subdivisions=quality==1?4:quality;
++      clean.Init(flow.w*subdivisions,flow.h*subdivisions,GL_RGBA8);
 +      if(!filter.Init(R"(
 +uniform sampler2D field,a,b;
 +uniform float subdivision;
@@ -1332,7 +1343,7 @@ index 0000000..7582176
 +     ivec2 cell=clamp(origin+ivec2(i&1,i>>1),lo,hi);
 +     vec4 n=texelFetch(field,cell,0);
 +     vec2 candidate=round(n.xy*255.-128.);
-+     if(length(candidate-v)<.5 || n.z<.08)continue;
++     if(all(equal(candidate,v)) || n.z<.08)continue;
 +     vec2 delta=vec2(cell)+.5-center;
 +     float agreement=1.-smoothstep(.8,2.8,length(candidate-anchor));
 +     float weight=n.z*n.z/((1.+.65*dot(delta,delta))*(1.+4.*n.w));
@@ -1353,7 +1364,7 @@ index 0000000..7582176
 +uniform sampler2D a,b,flow;
 +uniform vec2 size;
 +uniform float phase;
-+uniform int eyes,neural,balanced,chroma;
++uniform int eyes,neural,chroma;
 +uniform sampler2D av,bv;
 +layout(location=0) out vec4 color;
 +layout(location=1) out vec4 other;
@@ -1374,12 +1385,10 @@ index 0000000..7582176
 +   blend=mix(phase,1.-mask,1.-abs(2.*phase-1.));
 + }else{
 +   vec4 f=texture(flow,clamp(uv,base+guard,end-guard));
-+   vec2 v=(f.xy-f.zw)*127.5/size;
-+   if(balanced==1){
-+     v=(f.xy*255.-128.)/size;
-+     float nearer=step(.5,phase);
-+     blend=mix(nearer,phase,mix(f.w,1.,f.z));
-+   }
++   vec2 motion=f.xy*255.-128.;
++   vec2 v=motion/size;
++   float nearer=step(.5,phase);
++   blend=mix(nearer,phase,mix(f.w,1.,f.z));
 +   da=-phase*v;db=(1.-phase)*v;
 + }
 + vec2 low=base+.5/dim,high=end-.5/dim;
@@ -1484,21 +1493,24 @@ index 0000000..7582176
 +      }
 +      else
 +      {
++        scan.Use();
++        scan.Bind("a",0,src[i][0]);scan.Bind("b",1,src[j][0]);
++        glUniform2f(scan.Loc("size"),w,h);glUniform2f(scan.Loc("grid"),flow.w,flow.h);
++        glUniform1i(scan.Loc("eyes"),eyes);
++        if(!scan.Draw(seeds))return false;
 +        search.Use();
++        search.Bind("candidates",2,seeds);
 +        search.Bind("a",0,src[i][0]);search.Bind("b",1,src[j][0]);
 +        glUniform2f(search.Loc("size"),w,h);glUniform2f(search.Loc("grid"),flow.w,flow.h);
 +        glUniform1i(search.Loc("eyes"),eyes);glUniform1i(search.Loc("level"),level);
 +        if(!search.Draw(flow))return false;
-+        if(level>=2)
-+        {
-+          filter.Use();
-+          filter.Bind("field",0,flow);
-+          filter.Bind("a",1,src[i][0]);
-+          filter.Bind("b",2,src[j][0]);
-+          glUniform1i(filter.Loc("eyes"),eyes);
-+          glUniform1f(filter.Loc("subdivision"),float(level));
-+          if(!filter.Draw(clean))return false;
-+        }
++        filter.Use();
++        filter.Bind("field",0,flow);
++        filter.Bind("a",1,src[i][0]);
++        filter.Bind("b",2,src[j][0]);
++        glUniform1i(filter.Loc("eyes"),eyes);
++        glUniform1f(filter.Loc("subdivision"),float(clean.w/flow.w));
++        if(!filter.Draw(clean))return false;
 +      }
 +      if(!Check(stage))return false;
 +      fieldA=a.serial;fieldB=b.serial;
@@ -1511,7 +1523,7 @@ index 0000000..7582176
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
 +    glUniform1i(warp.Loc("neural"),rifeReady);
-+    glUniform1i(warp.Loc("balanced"),level==2 || level==3);
++
 +    // U and V share coordinates, confidence and visibility. Render together.
 +    warp.Bind("av",3,src[i][2]);warp.Bind("bv",4,src[j][2]);
 +    for(int p=0;p<2;p++)
@@ -1520,7 +1532,7 @@ index 0000000..7582176
 +      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
 +      for(int eye=0;eye<(rifeReady?eyes:1);++eye)
 +      {
-+        warp.Bind("flow",2,rifeReady?net.result[eye]:(level>=2?clean:flow));
++        warp.Bind("flow",2,rifeReady?net.result[eye]:clean);
 +        int extent=output[p].w/(rifeReady?eyes:1);
 +        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
 +      }

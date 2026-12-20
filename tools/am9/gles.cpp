@@ -9,6 +9,7 @@ static int pattern(int x,int y,int step,int speed,int mode)
  int shift=step*speed;
  if(mode==0 && x>=86+shift && x<198+shift && y>=23 && y<158)
    return ((x-shift+2*y)/7)%2 ? 214:166;
+ if(mode==3)x+=y<90?shift:-shift;
  int u=x+512-(mode==1?shift:0);
  if(mode==2)y+=512-shift;
  return 35+(u*5+y*3)%48+((u/23+y/11)%2)*23;
@@ -80,7 +81,7 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
 }
-for(int profile:{2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
+for(int profile:{1,2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2,3}){
  const int w=320,h=180;
  GPU::Frame frames[2];
  std::vector<uint8_t> data[2][3];
@@ -110,8 +111,8 @@ for(int profile:{2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
    }
  }
  assert(double(error)/n < (mode==2?6.0:16.0));
- assert(ghost<1300);
- std::cout<<(profile==2?"Balanced":"Detail")<<" step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
+ assert(ghost<(profile==1?3300:1300));
+ std::cout<<profile<<" step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
  gpu.Clear();
 }
 }
