@@ -1,0 +1,764 @@
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index a3b7215..6d7779f 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26264,3 +26264,27 @@ msgstr ""
+ msgctxt "#40804"
+ msgid "{0:.1f} dB"
+ msgstr ""
++
++msgctxt "#39851"
++msgid "AM9 MEMC 2D"
++msgstr ""
++
++msgctxt "#39852"
++msgid "AM9 MEMC 3D (SBS / MVC)"
++msgstr ""
++
++msgctxt "#39853"
++msgid "Fast"
++msgstr ""
++
++msgctxt "#39854"
++msgid "Balanced"
++msgstr ""
++
++msgctxt "#39855"
++msgid "Detail"
++msgstr ""
++
++msgctxt "#39856"
++msgid "Experimental software interpolation for progressive SDR video. Takes effect on the next playback. Use manual SBS on the projector for 3D."
++msgstr ""
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 62710ba..a79657f 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -47,6 +47,32 @@
+         </setting>
+       </group>
+       <group id="2" label="19177">
++        <setting id="videoplayer.am9memc2d" type="integer" label="39851" help="39856">
++          <level>1</level>
++          <default>2</default>
++          <constraints>
++            <options>
++              <option label="351">0</option>
++              <option label="39853">1</option>
++              <option label="39854">2</option>
++              <option label="39855">3</option>
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
++        <setting id="videoplayer.am9memc3d" type="integer" label="39852" help="39856">
++          <level>1</level>
++          <default>2</default>
++          <constraints>
++            <options>
++              <option label="351">0</option>
++              <option label="39853">1</option>
++              <option label="39854">2</option>
++              <option label="39855">3</option>
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
+         <setting id="videoplayer.adjustrefreshrate" type="integer" label="170" help="36164">
+           <level>1</level>
+           <default>2</default> <!-- ADJUST_REFRESHRATE_ON_STARTSTOP -->
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
+index 99285d6..e412b4b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
+@@ -19,6 +19,7 @@
+ #include "Overlay/DVDOverlayCodecTX3G.h"
+ #include "Overlay/DVDOverlayCodecText.h"
+ #include "Overlay/OverlayCodecWebVTT.h"
++#include "Video/AM9Codec.h"
+ #include "Video/AddonVideoCodec.h"
+ #include "Video/DVDVideoCodec.h"
+ #include "Video/DVDVideoCodecFFmpeg.h"
+@@ -68,6 +69,9 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
+     return nullptr;
+   }
+
++  if (auto memc = AM9::Create(processInfo, hint, options))
++    return memc;
++
+   // platform specific video decoders
+   if (!(hint.codecOptions & CODEC_FORCE_SOFTWARE))
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
+new file mode 100644
+index 0000000..9bae7f3
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "AM9Codec.h"
++#include "AM9MVC.h"
++#include "AM9Motion.h"
++#include "DVDVideoCodecFFmpeg.h"
++#include "utils/log.h"
++#include <limits>
++
++namespace AM9
++{
++class Codec final : public CDVDVideoCodec
++{
++  std::unique_ptr<CDVDVideoCodecFFmpeg> software;
++  MVC stereo;
++  Motion motion;
++  VideoPicture a{}, b{};
++  double next{}, interval{}, source{};
++  int level{}, eyes{1};
++  bool reverse{}, drain{}, ended{}, failed{}, pending{};
++  static constexpr int64_t NO_TIME=std::numeric_limits<int64_t>::min();
++
++  bool Allocate(VideoPicture& p)
++  {
++    const int w=p.iWidth,h=p.iHeight;
++    int stride[YuvImage::MAX_PLANES]={w,w/2,w/2};
++    int offsets[YuvImage::MAX_PLANES]={0,w*h,w*h+w*h/4};
++    auto* buf=m_processInfo.GetVideoBufferManager().Get(AV_PIX_FMT_YUV420P,w*h*3/2,nullptr);
++    if (!buf) return false;
++    buf->SetDimensions(w,h,stride,offsets);
++    p.videoBuffer=buf;
++    return true;
++  }
++
++  static bool Map(VideoPicture& p, Image& image)
++  {
++    uint8_t* planes[YuvImage::MAX_PLANES]{};
++    int strides[YuvImage::MAX_PLANES]{};
++    p.videoBuffer->GetPlanes(planes);
++    p.videoBuffer->GetStrides(strides);
++    for (int k=0;k<3;++k)
++    {
++      if (!planes[k] || strides[k]<int(p.iWidth)/(k?2:1)) return false;
++      image.plane[k]=planes[k];
++      image.stride[k]=strides[k];
++    }
++    return true;
++  }
++
++  VCReturn Pair(VideoPicture& p,const Edge264MvcFrame& frame)
++  {
++    int w=frame.width_Y,h=frame.height_Y;
++    if (w<32 || h<32 || w>1920 || h>1080 || frame.bit_depth_Y!=8 ||
++        frame.bit_depth_C!=8 || frame.width_C*2!=w || frame.height_C*2!=h)
++      return VC_ERROR;
++    p.Reset();
++    p.iWidth=2*w;
++    p.iDisplayWidth=w;
++    p.iHeight=p.iDisplayHeight=h;
++    p.pixelFormat=AV_PIX_FMT_YUV420P;
++    p.color_space=AVCOL_SPC_BT709;
++    p.color_primaries=p.m_originalColorPrimaries=AVCOL_PRI_BT709;
++    p.color_transfer=AVCOL_TRC_BT709;
++    p.hdrTypeAlt=StreamHdrType::HDR_TYPE_NONE;
++    p.pts=frame.views[0].pts==NO_TIME ? double(DVD_NOPTS_VALUE) : double(frame.views[0].pts);
++    for (const auto& view:frame.views)
++      for (auto plane:view.planes)
++        if (!plane) return VC_NONE;
++    if (!Allocate(p)) return VC_ERROR;
++    Image dst;
++    if (!Map(p,dst)) return VC_ERROR;
++    p.videoBuffer->SyncStart();
++    for (int c=0;c<3;++c)
++    {
++      const int pitch=c?frame.stride_C:frame.stride_Y;
++      const int len=c?w/2:w;
++      for (int y=0;y<(c?h/2:h);++y)
++        for (int e=0;e<2;++e)
++          std::memcpy(dst.plane[c]+y*dst.stride[c]+e*len,
++                      frame.views[e^int(reverse)].planes[c]+y*pitch,len);
++    }
++    p.videoBuffer->SyncEnd();
++    return VC_PICTURE;
++  }
++
++  VCReturn Read()
++  {
++    if (software) return software->GetPicture(&b);
++    if (failed) return VC_EOF;
++    if (drain && !ended)
++    {
++      if (!stereo.End()) return VC_ERROR;
++      ended=true;
++    }
++    if (stereo.ready.empty()) return ended ? VC_EOF : VC_BUFFER;
++    const auto ret=Pair(b,stereo.ready.front());
++    stereo.Pop();
++    return ret;
++  }
++
++public:
++  explicit Codec(CProcessInfo& info): CDVDVideoCodec(info) {}
++  const char* GetName() override { return software ? "am9-memc" : "am9-memc-mvc"; }
++  bool IsAM9Memc() const override { return true; }
++  unsigned GetAllowedReferences() override {return 4;}
++  bool Open(CDVDStreamInfo& h,CDVDCodecOptions& options) override
++  {
++    level=Level(h);
++    if (!level) return false;
++    const double fps=double(h.fpsrate)/h.fpsscale;
++    interval=DVD_TIME_BASE/Target(fps);
++    source=DVD_TIME_BASE/fps;
++    if (h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
++        h.codec_tag==MKTAG('M','V','C','1'))
++    {
++      if (h.codec!=AV_CODEC_ID_H264 ||
++          !stereo.Open(h.extradata.GetData(),h.extradata.GetSize())) return false;
++      reverse=h.stereo_mode=="block_rl";
++      eyes=2;
++    }
++    else
++    {
++      auto hints=h;
++      hints.codecOptions|=CODEC_FORCE_SOFTWARE;
++      software=std::make_unique<CDVDVideoCodecFFmpeg>(m_processInfo);
++      if (!software->Open(hints,options)) return false;
++      if (h.stereo_mode=="left_right" || h.stereo_mode=="right_left") eyes=2;
++    }
++    m_processInfo.SetVideoDecoderName(GetName(),false);
++    m_processInfo.SetVideoDimensions(software?h.width:2*h.width,h.height);
++    m_processInfo.SetVideoInterlaced(false);
++    CLog::Log(LOGINFO,"AM9 MEMC {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,Target(fps));
++    return true;
++  }
++  void Reset() override
++  {
++    a.Reset();
++    b.Reset();
++    failed=drain=ended=pending=false;
++    if (software) software->Reset();
++    else stereo.Reset();
++  }
++  void Reopen() override
++  {
++    Reset();
++    if (software) software->Reopen();
++  }
++  void SetCodecControl(int flags) override
++  {
++    drain=(flags&DVD_CODEC_CTRL_DRAIN)!=0;
++    if (software) software->SetCodecControl(flags);
++  }
++  bool AddData(const DemuxPacket& packet) override
++  {
++    if (software) return software->AddData(packet);
++    if (ended) Reset();
++    if (packet.iSize>0)
++      failed=!stereo.Feed(packet.pData,packet.iSize,
++                         packet.pts==DVD_NOPTS_VALUE?NO_TIME:std::llround(packet.pts));
++    return true;
++  }
++
++  VCReturn GetPicture(VideoPicture* out) override
++  {
++    if (!pending)
++    {
++      const auto ret=Read();
++      if (ret==VC_EOF && a.videoBuffer)
++      {
++        out->CopyRef(a);
++        out->pts=next;
++        out->dts=DVD_NOPTS_VALUE;
++        out->iDuration=interval;
++        next+=interval;
++        if (!Due(next,a.pts+source))
++          a.Reset();
++        return VC_PICTURE;
++      }
++      if (ret!=VC_PICTURE) return ret;
++      if (eyes==2)
++      {
++        b.stereoMode.clear();
++        b.iDisplayWidth=b.iHeight*16/9;
++        b.iDisplayHeight=b.iHeight;
++      }
++      if (!b.videoBuffer || b.videoBuffer->GetFormat()!=AV_PIX_FMT_YUV420P ||
++          b.iFlags&(DVP_FLAG_DROPPED|DVP_FLAG_INTERLACED) ||
++          b.pts==DVD_NOPTS_VALUE || b.iWidth%(eyes*2) || b.iHeight%2 ||
++          b.iWidth<32 || b.iHeight<32 || b.iWidth>3840 || b.iHeight>1080)
++      {
++        a.Reset();
++        out->CopyRef(b);
++        b.Reset();
++        return VC_PICTURE;
++      }
++      if (!a.videoBuffer || a.iWidth!=b.iWidth || a.iHeight!=b.iHeight ||
++          b.pts-a.pts<source*0.5 || b.pts-a.pts>source*1.6)
++      {
++        // Preserve the original across a timestamp discontinuity; never
++        // estimate motion between pictures on opposite sides of a seek.
++        const bool previous=a.videoBuffer!=nullptr;
++        if (previous) out->CopyRef(a);
++        a.CopyRef(b);
++        b.Reset();
++        next=a.pts;
++        return previous ? VC_PICTURE : VC_NONE;
++      }
++      Image left,right;
++      if (!Map(a,left) || !Map(b,right)) return VC_ERROR;
++      a.videoBuffer->SyncStart();
++      b.videoBuffer->SyncStart();
++      motion.Estimate(left,right,a.iWidth,a.iHeight,eyes,level);
++      b.videoBuffer->SyncEnd();
++      a.videoBuffer->SyncEnd();
++      pending=true;
++    }
++
++    const double t=std::clamp((next-a.pts)/(b.pts-a.pts),0.0,1.0);
++    if (t<0.025)
++      out->CopyRef(a);
++    else
++    {
++      out->SetParams(a);
++      out->qp_table=nullptr;
++      if (!Allocate(*out)) return VC_ERROR;
++      Image left,right,dst;
++      if (!Map(a,left) || !Map(b,right) || !Map(*out,dst)) return VC_ERROR;
++      a.videoBuffer->SyncStart();
++      b.videoBuffer->SyncStart();
++      out->videoBuffer->SyncStart();
++      motion.Render(left,right,dst,t);
++      out->videoBuffer->SyncEnd();
++      b.videoBuffer->SyncEnd();
++      a.videoBuffer->SyncEnd();
++    }
++    out->pts=next;
++    out->dts=DVD_NOPTS_VALUE;
++    out->iDuration=interval;
++    out->iRepeatPicture=0;
++    next+=interval;
++    if (!Due(next,b.pts))
++    {
++      a.CopyRef(b);
++      b.Reset();
++      pending=false;
++    }
++    return VC_PICTURE;
++  }
++};
++
++std::unique_ptr<CDVDVideoCodec> Create(CProcessInfo& info, CDVDStreamInfo& h, CDVDCodecOptions& options)
++{
++  auto decoder=std::make_unique<Codec>(info);
++  if (decoder->Open(h,options)) return decoder;
++  return {};
++}
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
+new file mode 100644
+index 0000000..5902ec3
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "DVDVideoCodec.h"
++#include "DVDStreamInfo.h"
++#include "AM9Motion.h"
++#include "ServiceBroker.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++
++namespace AM9
++{
++inline int Level(const CDVDStreamInfo& h)
++{
++  if (h.cryptoSession || h.externalInterfaces || h.interlaced || h.fpsscale<=0 ||
++      h.fpsrate<=0 || h.bitdepth>8 || h.hdrType!=StreamHdrType::HDR_TYPE_NONE ||
++      h.width<32 || h.height<32 || h.height>1080 || h.orientation!=0 ||
++      (h.codec!=AV_CODEC_ID_H264 && h.codec!=AV_CODEC_ID_HEVC &&
++       h.codec!=AV_CODEC_ID_MPEG2VIDEO))
++    return 0;
++  const double fps=double(h.fpsrate)/h.fpsscale;
++  if (fps<23 || fps>30.1) return 0;
++  bool packed=h.stereo_mode=="left_right" || h.stereo_mode=="right_left";
++  bool mvc=h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
++           h.codec_tag==MKTAG('M','V','C','1');
++  if (h.width>(packed?3840:1920) ||
++      (!mvc && !packed && !h.stereo_mode.empty() && h.stereo_mode!="mono"))
++    return 0;
++  if (mvc && (h.codec!=AV_CODEC_ID_H264 || h.extradata.GetSize()<7 || h.extradata.GetData()[0]!=1))
++    return 0;
++  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++  const int level=settings->GetInt(mvc || packed ? "videoplayer.am9memc3d" : "videoplayer.am9memc2d");
++  return level>=1 && level<=3 ? level : 0;
++}
++std::unique_ptr<CDVDVideoCodec> Create(CProcessInfo&, CDVDStreamInfo&, CDVDCodecOptions&);
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
+new file mode 100644
+index 0000000..c43b062
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "edge264/edge264mvc.h"
++#include <algorithm>
++#include <cstdint>
++#include <deque>
++#include <vector>
++
++namespace AM9
++{
++// Kodi's Matroska demuxer appends the mvcC record to avcC. Keep the
++// dependent parameter sets, including after a flush at a seek.
++class MVC
++{
++  Edge264MvcDecoder* decoder{};
++  std::vector<std::vector<uint8_t>> headers;
++  int length{};
++  bool first{true};
++
++  static unsigned Read(const uint8_t* p, int n)
++  {
++    unsigned v=0;
++    while (n--) v=(v<<8)|*p++;
++    return v;
++  }
++  bool Config(const uint8_t* p, size_t n)
++  {
++    if (n<7 || *p!=1) return false;
++    size_t i=5;
++    for (int mask : {31,255})
++    {
++      if (i>=n) return false;
++      int count=p[i++]&mask;
++      while (count--)
++      {
++        if (n-i<2) return false;
++        unsigned len=Read(p+i,2);
++        i+=2;
++        if (!len || len>n-i) return false;
++        headers.emplace_back(p+i,p+i+len);
++        i+=len;
++      }
++    }
++    return true;
++  }
++  bool Receive()
++  {
++    Edge264MvcFrame f{};
++    while (true)
++    {
++      int r=edge264mvc_receive_frame(decoder,&f);
++      if (r==EDGE264MVC_AGAIN || r==EDGE264MVC_END) return true;
++      if (r!=0) return false;
++      if (ready.size()>=24)
++      {
++        edge264mvc_release_frame(decoder,&f);
++        return false;
++      }
++      ready.push_back(f);
++    }
++  }
++  bool Send(const uint8_t* p,size_t n,int64_t pts)
++  {
++    int r;
++    do
++    {
++      r=edge264mvc_send_nal(decoder,p,n,pts,0);
++      if (r<=EDGE264MVC_NOMEM || !Receive()) return false;
++    } while (r==EDGE264MVC_AGAIN);
++    return true;
++  }
++public:
++  std::deque<Edge264MvcFrame> ready;
++  MVC()=default;
++  MVC(const MVC&)=delete;
++  MVC& operator=(const MVC&)=delete;
++  ~MVC()
++  {
++    if (decoder)
++    {
++      Reset();
++      edge264mvc_close(&decoder);
++    }
++  }
++  bool Open(const uint8_t* p,size_t n)
++  {
++    if (!p || n<7 || n>1048576 || !Config(p,n)) return false;
++    length=(p[4]&3)+1;
++    const uint8_t tag[]={'m','v','c','C'};
++    auto* ext=std::search(p+6,p+n,tag,tag+4);
++    if (ext!=p+n && !Config(ext+4,p+n-ext-4)) return false;
++    if (std::none_of(headers.begin(),headers.end(),[](auto& h){return (h[0]&31)==15;}))
++      return false;
++    Edge264MvcSettings cfg{};
++    edge264mvc_default_settings(&cfg);
++    cfg.n_threads=3;
++    cfg.max_frame_pixels=1920*1080;
++    return edge264mvc_open(&decoder,&cfg)==0;
++  }
++  void Pop()
++  {
++    edge264mvc_release_frame(decoder,&ready.front());
++    ready.pop_front();
++  }
++  void Reset()
++  {
++    while (!ready.empty()) Pop();
++    if (decoder) edge264mvc_flush(decoder);
++    first=true;
++  }
++  bool Feed(const uint8_t* p,size_t n,int64_t pts)
++  {
++    if (first)
++    {
++      for (auto& h:headers)
++        if (!Send(h.data(),h.size(),pts)) return false;
++      first=false;
++    }
++    while (n)
++    {
++      if (n<static_cast<size_t>(length)) return false;
++      unsigned len=Read(p,length);
++      n-=length;
++      p+=length;
++      if (len>n || !len || !Send(p,len,pts)) return false;
++      p+=len;
++      n-=len;
++    }
++    return true;
++  }
++  bool End() { return edge264mvc_send_end(decoder)==0 && Receive(); }
++};
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
+new file mode 100644
+index 0000000..f122aee
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace AM9
++{
++inline double Target(double fps)
++{
++  return std::abs(fps-23.976)<0.012 || std::abs(fps-29.97)<0.012 ? 60000.0/1001 : 60.0;
++}
++
++// Allow millisecond timecode rounding in Matroska without accumulating drift.
++inline bool Due(double next,double end) { return next<end-1000.0; }
++
++struct Image
++{
++  uint8_t* plane[3]{};
++  int stride[3]{};
++};
++struct Vector
++{
++  int x{}, y{};
++};
++
++// One field per source interval. Displacements never cross a stereo boundary.
++class Motion
++{
++  int width{}, height{}, eyes{}, block{}, cols{}, rows{};
++  bool cut{};
++  std::vector<Vector> field;
++
++public:
++  void Estimate(const Image& a, const Image& b, int w, int h, int views, int level)
++  {
++    width=w/views;
++    height=h;
++    eyes=views;
++    block=level==1 ? 64 : level==2 ? 32 : 16;
++    cols=(width+block-1)/block;
++    rows=(height+block-1)/block;
++    field.resize(eyes*cols*rows);
++    int changed=0, samples=0;
++    for (int y=4;y<h;y+=16)
++      for (int x=4;x<w;x+=16)
++      {
++        changed+=std::abs(a.plane[0][y*a.stride[0]+x]-b.plane[0][y*b.stride[0]+x])>42;
++        ++samples;
++      }
++    cut=changed*5>samples*3;
++    if (cut)
++      return;
++    for (int eye=0;eye<eyes;++eye)
++      for (int j=0;j<rows;++j)
++        for (int i=0;i<cols;++i)
++        {
++          int x=std::min(width-1,i*block+block/2);
++          int y=std::min(h-1,j*block+block/2);
++          auto pixel=[&](const Image& p,int u,int v) {
++            return p.plane[0][std::clamp(v,0,h-1)*p.stride[0]+eye*width+std::clamp(u,0,width-1)];
++          };
++          auto cost=[&](Vector d) {
++            int sum=std::abs(d.x)+std::abs(d.y);
++            for (int k=0;k<12;++k)
++            {
++              int u=x+((k*7)%13-6)*block/12;
++              int v=y+((k*5)%11-5)*block/12;
++              sum+=std::min(64,std::abs(pixel(a,u,v)-pixel(b,u+d.x,v+d.y)));
++              if (level>1)
++                sum+=std::min(64,std::abs(pixel(b,u,v)-pixel(a,u-d.x,v-d.y)));
++            }
++            return sum;
++          };
++          Vector best{};
++          int error=cost(best);
++          auto tryMove=[&](Vector d) {
++            const int c=cost(d);
++            if (c<error) { best=d; error=c; }
++          };
++          if (error>12 && i)
++            tryMove(field[(eye*rows+j)*cols+i-1]);
++          if (error>12 && j)
++            tryMove(field[(eye*rows+j-1)*cols+i]);
++          for (int step=16;step && error>12;step/=2)
++          {
++            const Vector center=best;
++            tryMove({center.x+step,center.y});
++            tryMove({center.x-step,center.y});
++            tryMove({center.x,center.y+step});
++            tryMove({center.x,center.y-step});
++          }
++          field[(eye*rows+j)*cols+i]=best;
++        }
++  }
++
++  void Render(const Image& a,const Image& b,Image dst,double t) const
++  {
++    const int weight=std::clamp(int(256*t+0.5),0,256);
++    for (int p=0;p<3;++p)
++    {
++      const int s=p?2:1, w=width/s, h=height/s, tile=block/s;
++      if (cut || weight==0)
++      {
++        for (int y=0;y<h;++y)
++          std::memcpy(dst.plane[p]+y*dst.stride[p],a.plane[p]+y*a.stride[p],w*eyes);
++        continue;
++      }
++      for (int e=0;e<eyes;++e)
++        for (int y=0;y<h;y+=tile)
++          for (int x=0;x<w;x+=tile)
++          {
++            const Vector d=field[(e*rows+y/tile)*cols+x/tile];
++            const int n=std::min(tile,w-x), m=std::min(tile,h-y);
++            const int ax=std::clamp(x-int(std::lround(t*d.x/s)),0,w-n);
++            const int bx=std::clamp(x+int(std::lround((1-t)*d.x/s)),0,w-n);
++            const int ay=std::clamp(y-int(std::lround(t*d.y/s)),0,h-m);
++            const int by=std::clamp(y+int(std::lround((1-t)*d.y/s)),0,h-m);
++            for (int k=0;k<m;++k)
++            {
++              auto* out=dst.plane[p]+(y+k)*dst.stride[p]+e*w+x;
++              auto* left=a.plane[p]+(ay+k)*a.stride[p]+e*w+ax;
++              auto* right=b.plane[p]+(by+k)*b.stride[p]+e*w+bx;
++              for (int u=0;u<n;++u)
++                out[u]=(left[u]*(256-weight)+right[u]*weight+128)>>8;
++            }
++          }
++    }
++  }
++};
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 6e8283c..cce9c2f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -1,8 +1,14 @@
+-set(SOURCES AddonVideoCodec.cpp
++set(SOURCES AM9Codec.cpp
++            edge264/src/edge264mvc.c
++            AddonVideoCodec.cpp
+             DVDVideoCodec.cpp
+             DVDVideoCodecFFmpeg.cpp)
+
+-set(HEADERS AddonVideoCodec.h
++set_source_files_properties(edge264/src/edge264mvc.c PROPERTIES
++  COMPILE_OPTIONS "-std=gnu11;-fwrapv;-flax-vector-conversions;-Wno-override-init;-Wno-error"
++  SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
++set(HEADERS AM9Codec.h AM9MVC.h AM9Motion.h
++            AddonVideoCodec.h
+             DVDVideoCodec.h
+             DVDVideoCodecFFmpeg.h
+             DVDVideoPP.h)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 8e15f89..136f466 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -191,6 +191,7 @@ public:
+    * should return codecs name
+    */
+   virtual const char* GetName() = 0;
++  virtual bool IsAM9Memc() const { return false; }
+
+   /**
+    * How many packets should player remember, so codec can recover should
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 322c2a5..ccacdc6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -9,6 +9,7 @@
+ #include "VideoPlayer.h"
+
+ #include "DVDCodecs/DVDCodecUtils.h"
++#include "DVDCodecs/Video/AM9Codec.h"
+ #include "DVDDemuxers/DVDDemux.h"
+ #include "DVDDemuxers/DVDDemuxCC.h"
+ #include "DVDDemuxers/DVDDemuxFFmpeg.h"
+@@ -4992,7 +4993,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+                                                    (double)DVD_TIME_BASE * hint.fpsscale /
+                                                    (hint.fpsrate * (hint.interlaced ? 2 : 1)));
+
+-      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
++      if (AM9::Level(hint))
++        m_renderManager.TriggerUpdateResolution(AM9::Target(framerate), 3840, 2160, "");
++      else
++        m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
+     }
+   }
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 1d4f89f..dfc62ec 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -9,6 +9,7 @@
+ #include "VideoPlayerVideo.h"
+
+ #include "DVDCodecs/DVDCodecUtils.h"
++#include "DVDCodecs/Video/AM9Codec.h"
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
+@@ -236,6 +237,13 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<CDVDVid
+
+   m_pVideoCodec = std::move(codec);
+   m_hints = hint;
++  if (m_pVideoCodec && m_pVideoCodec->IsAM9Memc())
++  {
++    m_fFrameRate = AM9::Target(m_fFrameRate);
++    m_processInfo.SetVideoFps(static_cast<float>(m_fFrameRate));
++    m_hints.stereo_mode.clear();
++    m_fForcedAspectRatio = 0.0f;
++  }
+   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
+   m_rewindStalled = false;
+   m_packets.clear();
+@@ -813,7 +821,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+     }
+
+     // set stereo mode if not set by decoder
+-    if (m_picture.stereoMode.empty())
++    if (m_picture.stereoMode.empty() && !m_pVideoCodec->IsAM9Memc())
+     {
+       std::string stereoMode;
+       switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))

@@ -11,10 +11,16 @@ PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/CoreELEC/xbmc/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libfmt lirc libfstrcmp flatbuffers:host flatbuffers libudfread spdlog obu_util libdovi"
 PKG_DEPENDS_HOST="toolchain"
+PKG_DEPENDS_UNPACK="edge264mvc"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
 post_unpack() {
+  local mvc_src="$(get_build_dir edge264mvc)"
+  local mvc_dst="$(get_build_dir kodi)/xbmc/cores/VideoPlayer/DVDCodecs/Video/edge264"
+  mkdir -p "${mvc_dst}"
+  cp -R "${mvc_src}/src" "${mvc_src}/edge264mvc.h" "${mvc_src}/LICENSE_BSD.txt" "${mvc_dst}/"
+
   if [ -f ${DISTRO_DIR}/${DISTRO}/splash/${DEVICE}/splash-1080.png ]; then
     rm -rf $(get_build_dir ${PKG_NAME})/media/splash.*
     cp -PR ${DISTRO_DIR}/${DISTRO}/splash/${DEVICE}/splash-1080.png $(get_build_dir ${PKG_NAME})/media/splash.png
@@ -348,6 +354,9 @@ post_make_target() {
 }
 
 post_makeinstall_target() {
+  install -Dm644 "$(get_build_dir edge264mvc)/LICENSE_BSD.txt" \
+    "${INSTALL}/usr/share/licenses/edge264mvc/LICENSE_BSD.txt"
+
   mkdir -p ${INSTALL}/.noinstall
   mv ${INSTALL}/usr/share/kodi/addons/skin.estuary \
      ${INSTALL}/usr/share/kodi/addons/service.xbmc.versioncheck \
