@@ -5,16 +5,30 @@ Le correctif se construit avec Kodi pour Amlogic-ce. Il ne faut installer aucun 
 
 ## Construction
 
-Depuis un clone du dépôt albaintor/CoreELEC avec les dépendances de compilation installées, utiliser la branche de test.
+Depuis une branche locale qui suit albaintor/CoreELEC, branche am9-native-memc, attendre la fin de toute compilation en cours. La capture nécessite le pilote et Kodi dans la même image. Pour passer de la version GPU seule à cette version, reconstruire les paquets concernés dans un environnement CoreELEC fonctionnel.
 
 ```sh
-git fetch origin am9-native-memc
-git switch am9-native-memc
-git pull --ff-only origin am9-native-memc
-PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64 ./scripts/build_mt kodi
+git pull --ff-only
+export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
+./scripts/clean common_drivers
+./scripts/clean linux
+./scripts/clean kodi
+make image
 ```
 
-La commande compile le paquet, sans générer d’image installable. Intégrer ensuite le paquet par le processus de construction habituel de l’image fix3d. Le téléchargement de edge264-mvc et du modèle am9rife est automatique au dépaquetage. Si l'ancienne source Kodi est déjà en cache, vérifier la présence du répertoire edge264 et du correctif kodi-11 dans les sources dépaquetées.
+Le noyau intègre common_drivers au dépaquetage. Les sources edge264-mvc et les poids am9rife sont récupérés automatiquement. Conserver une image fonctionnelle pour revenir en arrière en cas de problème.
+
+## Décodage expérimental Amlogic
+
+Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi tente le VPU pour les sources éligibles de largeur multiple de 16 et de hauteur paire. Le pilote amlvideo convertit les surfaces avec GE2D pendant le retrait de l’image sur /dev/video10. Les deux vues MVC sont réunies côte à côte avant la restitution de la surface au décodeur. Le chemin conserve une copie du tampon YUV vers Kodi et le transfert des textures GLES. Les images protégées, entrelacées ou encore compressées sont refusées.
+
+En lecture, vérifier le journal avec la commande suivante.
+
+```sh
+grep -E 'AM9 (VPU|MEMC|GLES|RIFE)' /storage/.kodi/temp/kodi.log | tail -20
+```
+
+La ligne AM9 VPU GE2D active confirme le transfert d’une image. Pour un MKV MVC 1080p, attendre 3840x1080 et views=2. Pour un SBS déjà assemblé, views=1 décrit la surface décodée unique. La moyenne mesure les appels qui ont retourné une image, y compris GE2D et la copie. Elle exclut le temps passé à attendre les données et le rendu GPU. En cas d’échec, AM9 VPU capture failed annonce une tentative de reprise logicielle avec les derniers paquets conservés. Une coupure est possible jusqu’à la prochaine image clé.
 
 ## Essai visuel
 
@@ -22,13 +36,13 @@ Dans Paramètres > Lecteur > Vidéos, section de lecture, AM9 MEMC 2D et AM9 MEM
 
 Activer l'ajustement de fréquence au démarrage et à l'arrêt, autoriser 2160p59,94 et 2160p60 si disponibles. Pour le MVC, le tampon vidéo 3840 × 1080 contient deux vues, affichées sur un écran 16/9 avec le mode HDMI 2D. Sélectionner manuellement SBS sur l'AWOL. En cas de retour en mode 3D automatique, vérifier le mode stéréoscopique de Kodi et le mode HDMI réellement négocié. Pour la comparaison en mode Off, revenir au mode de projection correspondant à la source originale.
 
-Sur un panoramique, comparer les profils sur le même plan. Vérifier les contours, les zones masquées, les coupures, l'ordre des yeux, les sauts avant/arrière, le décalage audio et les images perdues. Ce traitement utilise le lecteur Kodi et un décodeur logiciel. Il n'y a pas de réencodage. Le coût total sur AM9 reste à mesurer.
+Sur un panoramique, comparer les profils sur le même plan. Vérifier les contours, les zones masquées, les coupures, l'ordre des yeux, les sauts avant/arrière, le décalage audio et les images perdues. Il n'y a pas de réencodage. Le coût total sur AM9 reste à mesurer.
 
 ## Périmètre
 
 - Sources SDR progressives de 23 à 30 i/s environ, 8 bits 4:2:0, H.264, HEVC et MPEG-2. Limite de 1920 × 1080 en 2D, 3840 × 1080 pour une source déjà identifiée SBS.
 - MVC sur piste AVC avec avcC et paramètres de la vue dépendante, notamment mvcC. Pas de prise en charge MEMC des ISO, du MVC Annex B, des sources protégées, des entrées via fournisseur externe, du HDR ou des films UHD 2D.
-- Fast, Balanced et Detail calculent les vecteurs par blocs de 32, 24 ou 16 pixels en OpenGL ES 3. Les textures YUV et le champ de mouvement sont réutilisés pour plusieurs instants. Le décodage reste logiciel car le plan amlvideo ne fournit pas directement les surfaces nécessaires.
+- Fast, Balanced et Detail calculent les vecteurs par blocs de 32, 24 ou 16 pixels en OpenGL ES 3. Les textures YUV et le champ de mouvement sont réutilisés pour plusieurs instants.
 - Ultimate utilise le réseau RIFE 4.6 à 128 × 64 par œil, à mi-intervalle. Les vecteurs et le masque sont adaptés aux autres instants avant reconstruction à la résolution de la source. Cette approximation réduit le coût et peut perdre des détails. Le temps réel sur Mali-G310 reste à vérifier. Les poids sont installés dans /usr/share/kodi/am9/flownet.bin. Si le réseau échoue, vérifier dans kodi.log le retour à Fast. En cas d’échec GLES, les images source sont répétées.
 - Les deux options sur Off rétablissent le choix normal du décodeur et de la fréquence à la prochaine ouverture. Revenir au mode automatique du projecteur si le SBS était forcé.
 - Audio et sous-titres suivent les chemins Kodi existants. La duplication des sous-titres et menus dans les deux vues SBS n'est pas implémentée. Si une vidéo saccade ou ne démarre pas, désactiver le niveau correspondant puis relancer.
@@ -51,3 +65,12 @@ EGL_PLATFORM=surfaceless /tmp/am9-gles "$R/models/rife-v4.6/flownet.bin"
 ```
 
 La mire contrôle les plans YUV et la séparation des deux yeux. Elle ne mesure pas le débit réel de la box.
+
+Pour tester les dimensions, les index, le refus des surfaces protégées et l’ordre des yeux sur l’hôte, définir D sur le répertoire common_drivers/drivers/media/video_processor/video_dev après application du patch. Le simulateur remplace GE2D et les fonctions du noyau.
+
+```sh
+t=$(mktemp -d)
+sed '/^#include/d' "$D/am9_capture.h" > "$t/am9_capture.h"
+cc -std=gnu11 -Wall -Werror -I"$t" tools/am9/capture-test.c -o "$t/check"
+"$t/check"
+```

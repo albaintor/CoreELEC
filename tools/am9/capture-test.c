@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Host simulator. Compile against am9_capture.h stripped of kernel includes.
+// Check destination geometry and ownership without emulating GE2D filtering.
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+typedef uint32_t u32, __u32;
+typedef uint64_t __u64;
+typedef unsigned char u8;
+#define U32_MAX UINT32_MAX
+#define PAGE_SHIFT 12
+#define PAGE_ALIGN(n) (((n)+4095)&~4095)
+#define IS_ERR_OR_NULL(p) (!(p))
+#define capable(c) authorized
+#define kzalloc(n,f) calloc(1,n)
+#define kfree free
+#define codec_mm_alloc_for_dma(owner,n,a,f) ((unsigned long)malloc((size_t)(n)<<PAGE_SHIFT))
+#define codec_mm_free_for_dma(owner,a) free((void*)(a))
+#define codec_mm_vmap(p,n) ((u8*)(p))
+#define codec_mm_unmap_phyaddr(p) ((void)0)
+#define codec_mm_dma_flush(p,n,d) ((void)0)
+#define __user
+#define u64_to_user_ptr(p) ((void*)(uintptr_t)(p))
+#define copy_to_user(p,s,n) (memcpy(p,s,n),0)
+#define copy_from_user copy_to_user
+#define create_ge2d_work_queue() calloc(1,sizeof(struct ge2d_context_s))
+#define destroy_ge2d_work_queue free
+#define canvas_pool_map_alloc_canvas(owner) (++allocated)
+#define canvas_pool_map_free_canvas(i) (--allocated)
+#define canvas_config_config(i,src) (can[i]=*(src))
+#define canvas_read(i,d) (*(d)=can[i])
+#define canvas_config(i,a,w,h,x,y) (can[i]=(struct canvas_s){{a},w,h,0})
+#define canvas_config_s canvas_s
+enum {GE2D_FORMAT_S8_Y=1,GE2D_FORMAT_S8_CB,GE2D_FORMAT_S8_CR,GE2D_FORMAT_M24_NV12,
+      GE2D_FORMAT_M24_NV21,GE2D_FORMAT_M24_YUV420,GE2D_LITTLE_ENDIAN=128,
+      CANVAS_TYPE_INVALID, VIDTYPE_MVC=16, VIDTYPE_VIU_NV12=128,VIDTYPE_VIU_NV21=32768,
+      VIDTYPE_COMPRESS=0x100000,VIDTYPE_INTERLACE=1,VIDTYPE_VIU_422=2,VIDTYPE_VIU_444=4,
+      VFRAME_FLAG_VIDEO_SECURE=0x20000,BITDEPTH_MASK=0x333};
+static int allocated, authorized=1;
+struct vivi_fh {struct am9_capture *am9;};
+struct canvas_s {union {unsigned long addr, phy_addr;};u32 width,height,endian;};
+static struct canvas_s can[256];
+struct vframe_s {
+ struct canvas_s canvas0_config[3], canvas1_config[3];
+ u32 plane_num,canvas0Addr,canvas1Addr,width,height,type,mem_sec,flag,bitdepth;
+};
+struct config_para_ex_s {
+ struct {u32 canvas_index,format,mem_type,width,height;} src_para,src2_para,dst_para;
+ struct {unsigned long addr;u32 w,h;} src_planes[3],dst_planes[3];
+};
+struct ge2d_context_s {struct config_para_ex_s *cfg;};
+static int ge2d_context_config_ex(struct ge2d_context_s *ctx,struct config_para_ex_s *c)
+{ctx->cfg=c;return 0;}
+static void stretchblt_noalpha(struct ge2d_context_s *ctx,int sx,int sy,int sw,int sh,
+                             int x,int y,int w,int h)
+{
+ struct config_para_ex_s *c=ctx->cfg;
+ int stride=c->dst_para.width;
+ assert(!sx && !sy && !y && sw==1920 && sh==1080 && x+w<=stride);
+ int value=c->src_planes[0].addr+(c->dst_para.format&127);
+ for(int j=0;j<h;++j) memset((u8*)c->dst_planes[0].addr+j*stride+x,value,w);
+}
+#include "am9_capture.h"
+int main(void)
+{
+ _Static_assert(sizeof(struct am9_request)==24,"ABI");
+ struct vivi_fh fh={0};
+ u8 *dst=malloc(AM9_BYTES);
+ authorized=0;
+ assert(am9_enable(&fh,false)==-EPERM);
+ authorized=1;
+ for(int views=1;views<=2;views++)for(int swap=0;swap<2;swap++){
+   assert(am9_enable(&fh,swap)==0);
+   struct am9_capture *a=fh.am9;
+   struct vframe_s v={.width=1920,.height=1080,.plane_num=views==2?3:2,
+      .type=views==2?VIDTYPE_MVC:VIDTYPE_VIU_NV21,.canvas0Addr=U32_MAX,.canvas1Addr=U32_MAX};
+   for(int i=0;i<3;i++){
+     v.canvas0_config[i]=(struct canvas_s){.addr=10,.width=1920,.height=1088};
+     v.canvas1_config[i]=v.canvas0_config[i];v.canvas1_config[i].addr=20;
+   }
+   v.mem_sec=1;assert(am9_capture_frame(a,&v)==-EPERM);v.mem_sec=0;
+   v.flag=VFRAME_FLAG_VIDEO_SECURE;assert(am9_capture_frame(a,&v)==-EPERM);v.flag=0;
+   v.height=1082;assert(am9_capture_frame(a,&v)==-ERANGE);v.height=1080;
+   v.type|=VIDTYPE_COMPRESS;assert(am9_capture_frame(a,&v)==-EOPNOTSUPP);v.type&=~VIDTYPE_COMPRESS;
+   a->status=am9_capture_frame(a,&v);assert(!a->status);
+   struct am9_request r={1,1920,1080,views,(uintptr_t)dst};
+   assert(am9_read(a,(unsigned long)&r)==-ESTALE);
+   r.index=0;assert(!am9_read(a,(unsigned long)&r));
+   assert(am9_read(a,(unsigned long)&r)==-EAGAIN);
+   int pos=0;
+   for(int plane=1;plane<=3;plane++){
+     int scale=plane==1?1:2;
+     for(int row=0;row<1080/scale;row++)for(int e=0;e<views;e++)
+       for(int x=0;x<1920/scale;x++)assert(dst[pos++]==10+10*(e^(swap && views==2))+plane);
+   }
+   assert(pos==AM9_BYTES*views/2);
+   am9_free(a);fh.am9=NULL;assert(!allocated);
+   printf("views=%d swap=%d OK\n",views,swap);
+ }
+ free(dst);
+}

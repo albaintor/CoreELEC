@@ -1,5 +1,5 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..b59b40d 100644
+index a3b7215..bdcdf19 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
 @@ -26264,3 +26264,31 @@ msgstr ""
@@ -28,7 +28,7 @@ index a3b7215..b59b40d 100644
 +msgstr ""
 +
 +msgctxt "#39856"
-+msgid "Experimental GPU interpolation with software decoding for progressive SDR video. Takes effect on the next playback. Use manual SBS on the projector for 3D."
++msgid "Experimental GPU interpolation with Amlogic hardware decoding and software fallback for progressive SDR video. Takes effect on the next playback. Use manual SBS on the projector for 3D."
 +msgstr ""
 +
 +msgctxt "#39857"
@@ -97,15 +97,19 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..51c32ac
+index 0000000..6d3b9c0
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,388 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
 +#include "AM9Motion.h"
 +#include "DVDVideoCodecFFmpeg.h"
++#include "DVDVideoCodecAmlogic.h"
++#include "AMLCodec.h"
++#include <chrono>
++#include <cerrno>
 +#include "utils/log.h"
 +#include <limits>
 +#include <atomic>
@@ -115,6 +119,12 @@ index 0000000..51c32ac
 +class Codec final : public CDVDVideoCodec
 +{
 +  std::unique_ptr<CDVDVideoCodecFFmpeg> software;
++  std::unique_ptr<CDVDVideoCodecAmlogic> vpu;
++  CDVDStreamInfo original;
++  CDVDCodecOptions originalOptions;
++  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
++  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
++  int64_t captureUs{};
 +  MVC stereo;
 +  AM9FrameInfo pair;
 +  inline static std::atomic<uint64_t> serial{1};
@@ -189,8 +199,64 @@ index 0000000..51c32ac
 +    return VC_PICTURE;
 +  }
 +
++  VCReturn Fallback(int reason)
++  {
++    CLog::Log(LOGWARNING,"AM9 VPU capture failed ({}) after {} pictures, reopening in software",reason,frames);
++    retrySoftware=true;
++    return VC_REOPEN;
++  }
++
++  VCReturn Capture()
++  {
++    if (vpu->AM9OpenFailed()) return Fallback(-ENODEV);
++    if (!submitted || !vpu->AM9Started()) return drain ? VC_EOF : VC_BUFFER;
++    VideoPicture raw;
++    const auto start=std::chrono::steady_clock::now();
++    const auto ret=vpu->GetPicture(&raw);
++    if (ret==VC_ERROR || ret==VC_REOPEN || (ret==VC_FLUSHED && !frames))
++      return Fallback(-EIO);
++    if (ret!=VC_PICTURE) return ret;
++    if (!raw.videoBuffer) return Fallback(-ENODATA);
++    auto* aml=static_cast<CAMLVideoBuffer*>(raw.videoBuffer);
++    if (!aml->m_amlCodec) return Fallback(-ENODEV);
++    b.SetParams(raw);
++    b.iWidth=inputWidth*(mvc ? 2 : 1);
++    b.iHeight=inputHeight;
++    b.pixelFormat=AV_PIX_FMT_YUV420P;
++    b.qp_table=nullptr;
++    if (!Allocate(b)) return Fallback(-ENOMEM);
++    Image dst;
++    if (!Map(b,dst)) return Fallback(-EINVAL);
++    const int w=b.iWidth, h=b.iHeight;
++    if (dst.stride[0]!=w || dst.stride[1]!=w/2 || dst.stride[2]!=w/2 ||
++        dst.plane[1]!=dst.plane[0]+w*h || dst.plane[2]!=dst.plane[1]+w*h/4)
++      return Fallback(-EINVAL);
++    b.videoBuffer->SyncStart();
++    const int result=aml->m_amlCodec->ReadAM9Capture(aml->m_bufferIndex,inputWidth,inputHeight,
++                                                    mvc ? 2 : 1,dst.plane[0]);
++    b.videoBuffer->SyncEnd();
++    // Returning CAMLVideoBuffer queues DONE, so amvideo never presents the
++    // original in parallel with the GLES renderer.
++    raw.Reset();
++    if (result) return Fallback(result);
++    captureUs+=std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now()-start).count();
++    ++frames;
++    ++measured;
++    if (frames==1 || frames%240==0)
++    {
++      CLog::Log(LOGINFO,"AM9 VPU GE2D active {}x{} views={} frames={} capture avg {:.2f} ms",
++                w,h,mvc ? 2 : 1,frames,double(captureUs)/1000.0/measured);
++      measured=0;
++      captureUs=0;
++    }
++    return VC_PICTURE;
++  }
++
 +  VCReturn Read()
 +  {
++    if (softwareFailed) return VC_ERROR;
++    if (vpu) return Capture();
 +    if (software) return software->GetPicture(&b);
 +    if (failed) return VC_EOF;
 +    if (drain && !ended)
@@ -206,7 +272,19 @@ index 0000000..51c32ac
 +
 +public:
 +  explicit Codec(CProcessInfo& info): CDVDVideoCodec(info) {}
-+  const char* GetName() override { return software ? "am9-memc" : "am9-memc-mvc"; }
++  const char* GetName() override
++  {
++    if (vpu) return mvc ? "am9-vpu-mvc" : "am9-vpu";
++    return software ? "am9-memc" : "am9-memc-mvc";
++  }
++  int GetDataLevel() const override { return vpu ? vpu->GetDataLevel() : 0; }
++  unsigned GetConvergeCount() override { return vpu ? 90 : 0; }
++  void SetSpeed(int value) override
++  {
++    speed=value;
++    if (vpu) vpu->SetSpeed(value);
++    if (software) software->SetSpeed(value);
++  }
 +  bool IsAM9Memc() const override { return true; }
 +  unsigned GetAllowedReferences() override {return 4;}
 +  bool Open(CDVDStreamInfo& h,CDVDCodecOptions& options) override
@@ -216,15 +294,34 @@ index 0000000..51c32ac
 +    const double fps=double(h.fpsrate)/h.fpsscale;
 +    interval=DVD_TIME_BASE/Target(fps);
 +    source=DVD_TIME_BASE/fps;
-+    if (h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
-+        h.codec_tag==MKTAG('M','V','C','1'))
++    mvc=h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
++        h.codec_tag==MKTAG('M','V','C','1');
++    inputWidth=h.width;
++    inputHeight=h.height;
++    eyes=mvc || h.stereo_mode=="left_right" || h.stereo_mode=="right_left" ? 2 : 1;
++    if (!retrySoftware && !(h.codecOptions & CODEC_FORCE_SOFTWARE) &&
++        h.width%16==0 && h.height%2==0)
++    {
++      auto hints=h;
++      if (mvc) hints.codec_tag=MKTAG('M','V','C','1');
++      auto hw=std::make_unique<CDVDVideoCodecAmlogic>(m_processInfo);
++      auto opts=options;
++      if (hw->Open(hints,opts))
++      {
++        original=h;
++        originalOptions=options;
++        hw->RequestAM9Capture();
++        vpu=std::move(hw);
++      }
++    }
++    if (!vpu && mvc)
 +    {
 +      if (h.codec!=AV_CODEC_ID_H264 ||
 +          !stereo.Open(h.extradata.GetData(),h.extradata.GetSize())) return false;
 +      reverse=h.stereo_mode=="block_rl";
 +      eyes=2;
 +    }
-+    else
++    else if (!vpu)
 +    {
 +      auto hints=h;
 +      hints.codecOptions|=CODEC_FORCE_SOFTWARE;
@@ -232,8 +329,8 @@ index 0000000..51c32ac
 +      if (!software->Open(hints,options)) return false;
 +      if (h.stereo_mode=="left_right" || h.stereo_mode=="right_left") eyes=2;
 +    }
-+    m_processInfo.SetVideoDecoderName(GetName(),false);
-+    m_processInfo.SetVideoDimensions(software?h.width:2*h.width,h.height);
++    m_processInfo.SetVideoDecoderName(GetName(),vpu!=nullptr);
++    m_processInfo.SetVideoDimensions(mvc?2*h.width:h.width,h.height);
 +    m_processInfo.SetVideoInterlaced(false);
 +    CLog::Log(LOGINFO,"AM9 MEMC GLES {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,Target(fps));
 +    return true;
@@ -244,21 +341,48 @@ index 0000000..51c32ac
 +    b.Reset();
 +    pair={};
 +    failed=drain=ended=pending=false;
-+    if (software) software->Reset();
++    submitted=false;
++    if (vpu) vpu->Reset();
++    else if (software) software->Reset();
 +    else stereo.Reset();
 +  }
 +  void Reopen() override
 +  {
++    if (retrySoftware && vpu)
++    {
++      a.Reset();
++      b.Reset();
++      pair={};
++      vpu.reset();
++      failed=drain=ended=pending=false;
++      softwareFailed=!Open(original,originalOptions);
++      if (!softwareFailed)
++      {
++        SetSpeed(speed);
++        SetCodecControl(control);
++      }
++      return;
++    }
 +    Reset();
 +    if (software) software->Reopen();
 +  }
 +  void SetCodecControl(int flags) override
 +  {
 +    drain=(flags&DVD_CODEC_CTRL_DRAIN)!=0;
++    control=flags;
++    if (vpu) vpu->SetCodecControl(flags);
 +    if (software) software->SetCodecControl(flags);
 +  }
 +  bool AddData(const DemuxPacket& packet) override
 +  {
++    if (softwareFailed) return true;
++    if (vpu)
++    {
++      const bool accepted=vpu->AddData(packet);
++      if (vpu->AM9OpenFailed()) return true; // keep the packet for VC_REOPEN
++      submitted|=accepted;
++      return accepted;
++    }
 +    if (software) return software->AddData(packet);
 +    if (ended) Reset();
 +    if (packet.iSize>0)
@@ -575,6 +699,83 @@ index 0000000..35becb9
 +  int stride[3]{};
 +};
 +}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index dabe064..929ff7c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2561,6 +2561,13 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
+   m_dll->codec_init_para(&am_private->gcodec, &am_private->vcodec);
+
+   std::string config_data = GetHDRStaticMetadata(dv_enable);
++  if (m_am9Capture && !m_hevcMvPairDoubleWrite &&
++      (am_private->video_format == VFORMAT_HEVC || am_private->video_format == VFORMAT_H264))
++  {
++    if (!config_data.empty()) config_data += ";";
++    config_data += am_private->video_format == VFORMAT_HEVC ?
++                   "hevc_double_write_mode:16" : "mh264_double_write_mode:16";
++  }
+   if (m_hevcMvPairDoubleWrite)
+   {
+     config_data += StringUtils::Format("{}hevc_mv_pair:{};hevc_double_write_mode:{}",
+@@ -2631,6 +2638,24 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
+   return true;
+ }
+
++// Same fixed-size ABI as common_drivers/video_dev/am9_capture.h.
++int CAMLCodec::ReadAM9Capture(uint32_t index, uint32_t width, uint32_t height,
++                               uint32_t views, uint8_t* pixels)
++{
++  struct Request
++  {
++    uint32_t index, width, height, views;
++    uint64_t pixels;
++  } r{index, width, height, views, reinterpret_cast<uintptr_t>(pixels)};
++  static_assert(sizeof(Request) == 24);
++  std::lock_guard<std::mutex> lock(m_amlVideoFileMutex);
++  if (!m_am9Capture || !m_amlVideoFile)
++    return -ENODEV;
++  if (m_am9Error)
++    return m_am9Error;
++  return m_amlVideoFile->IOControl(_IOW('A', 0xe2, Request), &r) < 0 ? -errno : 0;
++}
++
+ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
+ {
+   PosixFilePtr amlVideoFile = std::make_shared<PosixFile>();
+@@ -2642,6 +2667,11 @@ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
+
+   {
+     std::lock_guard<std::mutex> lock(m_amlVideoFileMutex);
++    m_am9Error = 0;
++    if (m_am9Capture && amlVideoFile->IOControl(
++            (hints.stereo_mode=="block_rl") != m_processInfo.GetVideoSettings().m_StereoInvert ?
++              _IO('A', 0xe3) : _IO('A', 0xe1), nullptr) < 0)
++      m_am9Error = -errno;
+     m_amlVideoFile = amlVideoFile;
+   }
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index 0bc9a7f..0be80b0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -88,6 +88,8 @@ public:
+   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect);
+   void          SetVideoRate(int videoRate);
+   uint64_t      GetOMXPts() const { return m_cur_pts; }
++  void RequestAM9Capture() { m_am9Capture = true; }
++  int ReadAM9Capture(uint32_t index, uint32_t width, uint32_t height, uint32_t views, uint8_t* pixels);
+   uint32_t      GetBufferIndex() const { return m_bufferIndex; };
+   bool          IsProgressive() const { return m_progressive; }
+   float         GetBufferLevel(int new_chunk, int &data_len, int &free_len, int &size);
+@@ -193,6 +195,8 @@ private:
+
+   unsigned int m_state;
+
++  bool m_am9Capture{};
++  int m_am9Error{};
+   PosixFilePtr     m_amlVideoFile;
+   std::mutex       m_amlVideoFileMutex;
+   std::deque<DequeuedFrame> m_dequeuedFrames;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 index 6e8283c..7563a84 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
@@ -638,6 +839,47 @@ index 8e15f89..d16afdc 100644
 
    /**
     * How many packets should player remember, so codec can recover should
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index b511921..15a4002 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -925,6 +925,22 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+   return retVal;
+ }
+
++bool CDVDVideoCodecAmlogic::AM9Started() const
++{
++  return m_opened && m_Codec && m_Codec->IsOpen();
++}
++
++bool CDVDVideoCodecAmlogic::AM9OpenFailed() const
++{
++  return m_opened && !AM9Started();
++}
++
++void CDVDVideoCodecAmlogic::RequestAM9Capture()
++{
++  if (m_Codec)
++    m_Codec->RequestAM9Capture();
++}
++
+ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
+ {
+   if (m_codecControlFlags != flags)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+index 88c5971..3c30a5b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+@@ -94,6 +94,9 @@ public:
+   virtual void SetSpeed(int iSpeed) override;
+   virtual void SetCodecControl(int flags) override;
+   virtual const char* GetName(void) override { return (const char*)m_pFormatName; }
++  void RequestAM9Capture();
++  bool AM9Started() const;
++  bool AM9OpenFailed() const;
+   virtual bool SupportsExtention();
+   virtual int GetDataLevel() const override;
+
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 index 322c2a5..38ee7c8 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
