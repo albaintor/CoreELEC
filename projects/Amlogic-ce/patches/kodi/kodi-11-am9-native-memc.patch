@@ -671,7 +671,7 @@ index 0000000..f122aee
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
-index 6e8283c..cce9c2f 100644
+index 6e8283c..7563a84 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 @@ -1,8 +1,14 @@
@@ -684,7 +684,7 @@ index 6e8283c..cce9c2f 100644
 
 -set(HEADERS AddonVideoCodec.h
 +set_source_files_properties(edge264/src/edge264mvc.c PROPERTIES
-+  COMPILE_OPTIONS "-std=gnu11;-fwrapv;-flax-vector-conversions;-Wno-override-init;-Wno-error"
++  COMPILE_OPTIONS "-std=gnu11;-fwrapv;-flax-vector-conversions;-Wno-override-init;-Wno-error=sign-compare"
 +  SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
 +set(HEADERS AM9Codec.h AM9MVC.h AM9Motion.h
 +            AddonVideoCodec.h
@@ -704,7 +704,7 @@ index 8e15f89..136f466 100644
    /**
     * How many packets should player remember, so codec can recover should
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 322c2a5..ccacdc6 100644
+index 322c2a5..38ee7c8 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -9,6 +9,7 @@
@@ -715,13 +715,17 @@ index 322c2a5..ccacdc6 100644
  #include "DVDDemuxers/DVDDemux.h"
  #include "DVDDemuxers/DVDDemuxCC.h"
  #include "DVDDemuxers/DVDDemuxFFmpeg.h"
-@@ -4992,7 +4993,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4992,7 +4993,14 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                     (double)DVD_TIME_BASE * hint.fpsscale /
                                                     (hint.fpsrate * (hint.interlaced ? 2 : 1)));
 
 -      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
 +      if (AM9::Level(hint))
-+        m_renderManager.TriggerUpdateResolution(AM9::Target(framerate), 3840, 2160, "");
++      {
++        std::string stereoMode;
++        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::Target(framerate)), 3840,
++                                                2160, stereoMode);
++      }
 +      else
 +        m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
      }
