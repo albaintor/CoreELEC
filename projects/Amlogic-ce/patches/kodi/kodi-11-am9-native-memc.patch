@@ -97,10 +97,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..6d3b9c0
+index 0000000..3adb2aa
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,398 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -166,7 +166,7 @@ index 0000000..6d3b9c0
 +  VCReturn Pair(VideoPicture& p,const Edge264MvcFrame& frame)
 +  {
 +    int w=frame.width_Y,h=frame.height_Y;
-+    if (w<32 || h<32 || w>1920 || h>1080 || frame.bit_depth_Y!=8 ||
++    if (w<32 || h<32 || w>1920 || h>1088 || frame.bit_depth_Y!=8 ||
 +        frame.bit_depth_C!=8 || frame.width_C*2!=w || frame.height_C*2!=h)
 +      return VC_ERROR;
 +    p.Reset();
@@ -299,8 +299,13 @@ index 0000000..6d3b9c0
 +    inputWidth=h.width;
 +    inputHeight=h.height;
 +    eyes=mvc || h.stereo_mode=="left_right" || h.stereo_mode=="right_left" ? 2 : 1;
-+    if (!retrySoftware && !(h.codecOptions & CODEC_FORCE_SOFTWARE) &&
-+        h.width%16==0 && h.height%2==0)
++    const bool forced=(h.codecOptions & CODEC_FORCE_SOFTWARE)!=0;
++    const bool even=h.width%2==0 && h.height%2==0;
++    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++    CLog::Log(LOGINFO,"AM9 VPU selection {}x{} codec={} profile={} mvc={} amcodec={} forcedSW={} retry={} even={}",
++              h.width,h.height,int(h.codec),int(h.profile),mvc,
++              settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEAMCODEC),forced,retrySoftware,even);
++    if (!retrySoftware && !forced && even)
 +    {
 +      auto hints=h;
 +      if (mvc) hints.codec_tag=MKTAG('M','V','C','1');
@@ -312,7 +317,12 @@ index 0000000..6d3b9c0
 +        originalOptions=options;
 +        hw->RequestAM9Capture();
 +        vpu=std::move(hw);
++        CLog::Log(LOGINFO,"AM9 VPU selected {}, waiting for first frame",vpu->GetName());
 +      }
++      else
++        CLog::Log(LOGWARNING,"AM9 VPU Amlogic refused stream, H264 threshold={} MPEG2 threshold={}",
++                  settings->GetInt(CSettings::SETTING_VIDEOPLAYER_USEAMCODECH264),
++                  settings->GetInt(CSettings::SETTING_VIDEOPLAYER_USEAMCODECMPEG2));
 +    }
 +    if (!vpu && mvc)
 +    {
@@ -417,7 +427,7 @@ index 0000000..6d3b9c0
 +      if (!b.videoBuffer || b.videoBuffer->GetFormat()!=AV_PIX_FMT_YUV420P ||
 +          b.iFlags&(DVP_FLAG_DROPPED|DVP_FLAG_INTERLACED) ||
 +          b.pts==DVD_NOPTS_VALUE || b.iWidth%(eyes*2) || b.iHeight%2 ||
-+          b.iWidth<32 || b.iHeight<32 || b.iWidth>3840 || b.iHeight>1080)
++          b.iWidth<32 || b.iHeight<32 || b.iWidth>3840 || b.iHeight>1088)
 +      {
 +        a.Reset();
 +        out->CopyRef(b);
@@ -491,7 +501,7 @@ index 0000000..6d3b9c0
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
 new file mode 100644
-index 0000000..ee27ac8
+index 0000000..785b338
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
 @@ -0,0 +1,35 @@
@@ -510,7 +520,7 @@ index 0000000..ee27ac8
 +{
 +  if (h.cryptoSession || h.externalInterfaces || h.interlaced || h.fpsscale<=0 ||
 +      h.fpsrate<=0 || h.bitdepth>8 || h.hdrType!=StreamHdrType::HDR_TYPE_NONE ||
-+      h.width<32 || h.height<32 || h.height>1080 || h.orientation!=0 ||
++      h.width<32 || h.height<32 || h.height>1088 || h.orientation!=0 ||
 +      (h.codec!=AV_CODEC_ID_H264 && h.codec!=AV_CODEC_ID_HEVC &&
 +       h.codec!=AV_CODEC_ID_MPEG2VIDEO))
 +    return 0;
@@ -700,7 +710,7 @@ index 0000000..35becb9
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index dabe064..929ff7c 100644
+index dabe064..93becc2 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -2561,6 +2561,13 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
@@ -742,7 +752,7 @@ index dabe064..929ff7c 100644
  bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
  {
    PosixFilePtr amlVideoFile = std::make_shared<PosixFile>();
-@@ -2642,6 +2667,11 @@ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
+@@ -2642,6 +2667,16 @@ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
 
    {
      std::lock_guard<std::mutex> lock(m_amlVideoFileMutex);
@@ -750,7 +760,12 @@ index dabe064..929ff7c 100644
 +    if (m_am9Capture && amlVideoFile->IOControl(
 +            (hints.stereo_mode=="block_rl") != m_processInfo.GetVideoSettings().m_StereoInvert ?
 +              _IO('A', 0xe3) : _IO('A', 0xe1), nullptr) < 0)
++    {
 +      m_am9Error = -errno;
++      CLog::Log(LOGWARNING,"AM9 VPU /dev/video10 GE2D enable failed ({})",m_am9Error);
++    }
++    else if (m_am9Capture)
++      CLog::Log(LOGINFO,"AM9 VPU /dev/video10 GE2D enabled");
      m_amlVideoFile = amlVideoFile;
    }
 
@@ -945,10 +960,10 @@ index 1d4f89f..dfc62ec 100644
        switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
 new file mode 100644
-index 0000000..e1ff0f2
+index 0000000..d31a146
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,136 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <GLES3/gl3.h>
@@ -965,6 +980,7 @@ index 0000000..e1ff0f2
 +struct State
 +{
 +  GLint program{}, fbo{}, active{}, unpack{}, row{}, viewport[4]{}, bindings[8]{}, samplers[8]{};
++  GLint skipX{},skipY{},pbo{};
 +  GLboolean mask[4]{};
 +  static constexpr GLenum caps[]={GL_BLEND,GL_SCISSOR_TEST,GL_DEPTH_TEST,GL_CULL_FACE,GL_STENCIL_TEST,GL_DITHER};
 +  bool enabled[6]{};
@@ -975,6 +991,12 @@ index 0000000..e1ff0f2
 +    glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
 +    glGetIntegerv(GL_UNPACK_ALIGNMENT,&unpack);
 +    glGetIntegerv(GL_UNPACK_ROW_LENGTH,&row);
++    glGetIntegerv(GL_UNPACK_SKIP_PIXELS,&skipX);
++    glGetIntegerv(GL_UNPACK_SKIP_ROWS,&skipY);
++    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&pbo);
++    if(pbo) glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
++    if(skipX) glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);
++    if(skipY) glPixelStorei(GL_UNPACK_SKIP_ROWS,0);
 +    glGetIntegerv(GL_VIEWPORT,viewport);
 +    glGetBooleanv(GL_COLOR_WRITEMASK,mask);
 +    for(int i=0;i<8;i++)
@@ -1000,7 +1022,11 @@ index 0000000..e1ff0f2
 +    for(int i=0;i<6;i++) if(enabled[i]) glEnable(caps[i]);
 +    glColorMask(mask[0],mask[1],mask[2],mask[3]);
 +    glActiveTexture(active);
-+    glUseProgram(program);
++    // Switching programs can free a program previously marked for deletion.
++    glUseProgram(program && glIsProgram(program) ? program : 0);
++    if(pbo) glBindBuffer(GL_PIXEL_UNPACK_BUFFER,pbo);
++    if(skipX) glPixelStorei(GL_UNPACK_SKIP_PIXELS,skipX);
++    if(skipY) glPixelStorei(GL_UNPACK_SKIP_ROWS,skipY);
 +    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbo);
 +    glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
 +    glPixelStorei(GL_UNPACK_ALIGNMENT,unpack);
@@ -1076,10 +1102,10 @@ index 0000000..e1ff0f2
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..be4091c
+index 0000000..1baa262
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,262 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1102,7 +1128,27 @@ index 0000000..be4091c
 +  Pass search,warp;
 +  Rife net;
 +  std::string error;
-+  bool failed{},rifeReady{};
++  bool failed{},rifeReady{},reportedPrior{};
++  GLenum prior{};
++  uint64_t lastId{};
++  float lastPhase{};
++  double start{},last{};
++  unsigned count{};
++  const char* stage{};
++  static GLenum Drain()
++  {
++    GLenum first=glGetError();
++    if(first!=GL_NO_ERROR)
++      for(int n=0;n<16 && glGetError()!=GL_NO_ERROR;n++) {}
++    return first;
++  }
++  bool Check(const char* label)
++  {
++    const GLenum code=Drain();
++    if(code==GL_NO_ERROR)return true;
++    error=std::string(label)+" GL error "+std::to_string(code);
++    return false;
++  }
 +  void Clear()
 +  {
 +    for(auto& set:src)for(auto& t:set)t.Clear();
@@ -1110,7 +1156,9 @@ index 0000000..be4091c
 +    flow.Clear();net.Clear();search.Clear();warp.Clear();
 +    if(fbo)glDeleteFramebuffers(1,&fbo);
 +    fbo=0;keys[0]=keys[1]=fieldA=fieldB=0;
-+    failed=rifeReady=false;
++    failed=rifeReady=reportedPrior=false;
++    lastId=count=0;
++    start=last=0;
 +    error.clear();
 +  }
 +
@@ -1128,6 +1176,7 @@ index 0000000..be4091c
 +    }
 +    const int block=quality==1?32:quality==3?16:24;
 +    flow.Init(((w/eyes+block-1)/block)*eyes,(h+block-1)/block,GL_RGBA8);
++    if(!Check("texture allocation"))return false;
 +    if(!search.Init(R"(
 +uniform sampler2D a,b;
 +uniform vec2 size,grid;
@@ -1237,6 +1286,19 @@ index 0000000..be4091c
 +              const char* model,GLuint* ids)
 +  {
 +    if(failed)return false;
++    // The render context is shared with Kodi. Attribute only our own errors.
++    prior=Drain();
++    error.clear();
++    const bool ok=Run(a,b,w,h,eyes,quality,phase,model,ids);
++    if(!Check("GLES state restore"))return false;
++    if(!ok && error.empty())error=stage;
++    return ok;
++  }
++
++  bool Run(const Frame& a,const Frame& b,int w,int h,int eyes,int quality,float phase,
++           const char* model,GLuint* ids)
++  {
++    stage="GLES setup";
 +    if(!fbo)
 +    {
 +      GLint version=0;
@@ -1245,11 +1307,14 @@ index 0000000..be4091c
 +    }
 +    State saved;
 +    glActiveTexture(GL_TEXTURE0);
++    if(!Check(stage))return false;
 +    if(fbo && (width!=w || height!=h || views!=eyes || level!=quality))Clear();
 +    if(!fbo && !Init(w,h,eyes,quality,model)){failed=true;return false;}
++    if(!Check("GLES init"))return false;
 +    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fbo);
 +    int i=keys[1]==a.serial || keys[0]==b.serial ? 1:0;
 +    if(!Upload(i,a)){error="Invalid source planes";return false;}
++    if(!Check("source upload"))return false;
 +    if(phase<=.025f)
 +    {
 +      for(int p=0;p<3;p++)ids[p]=src[i][p].id;
@@ -1258,11 +1323,13 @@ index 0000000..be4091c
 +        glBindTexture(GL_TEXTURE_2D,ids[p]);
 +        glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
 +      }
-+      return true;
++      return Check("source swizzle");
 +    }
 +    if(!Upload(1-i,b)){error="Invalid next planes";return false;}
++    if(!Check("next upload"))return false;
 +    if(fieldA!=a.serial || fieldB!=b.serial)
 +    {
++      stage=rifeReady ? "RIFE inference" : "motion search";
 +      if(rifeReady)
 +      {
 +        for(int eye=0;eye<eyes;eye++)
@@ -1276,8 +1343,10 @@ index 0000000..be4091c
 +        glUniform1i(search.Loc("eyes"),eyes);glUniform1i(search.Loc("level"),level);
 +        if(!search.Draw(flow))return false;
 +      }
++      if(!Check(stage))return false;
 +      fieldA=a.serial;fieldB=b.serial;
 +    }
++    stage="YUV reconstruction";
 +    warp.Use();
 +    glUniform1f(warp.Loc("phase"),phase);
 +    glUniform2f(warp.Loc("size"),w,h);
@@ -1292,6 +1361,7 @@ index 0000000..be4091c
 +        int extent=output[p].w/(rifeReady?eyes:1);
 +        if(!warp.Draw(output[p],eye*extent,extent))return false;
 +      }
++      if(!Check(stage))return false;
 +      ids[p]=output[p].id;
 +    }
 +    return true;
@@ -1500,18 +1570,19 @@ index 0000000..b80b5c5
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..21068e2 100644
+index 92b060b..7c066d2 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
   */
 
  #include "LinuxRendererGLES.h"
 +#include "AM9GLES.h"
++#include <chrono>
 
  #include "RenderFactory.h"
  #include "ServiceBroker.h"
-@@ -253,6 +254,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+@@ -253,6 +255,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
      buf.videoBuffer->Release();
    }
    buf.videoBuffer = picture.videoBuffer;
@@ -1519,7 +1590,7 @@ index 92b060b..21068e2 100644
    buf.videoBuffer->Acquire();
    buf.loaded = false;
    buf.m_srcPrimaries = picture.color_primaries;
-@@ -273,6 +275,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+@@ -273,6 +276,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
  void CLinuxRendererGLES::ReleaseBuffer(int idx)
  {
    CPictureBuffer &buf = m_buffers[idx];
@@ -1527,7 +1598,7 @@ index 92b060b..21068e2 100644
    if (buf.videoBuffer)
    {
      buf.videoBuffer->Release();
-@@ -422,6 +425,8 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
+@@ -422,6 +426,8 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
    // references alone so the renderer can keep presenting the last frame.
    if (!saveBuffers)
    {
@@ -1536,7 +1607,7 @@ index 92b060b..21068e2 100644
      for (int i = 0; i < m_NumYUVBuffers; i++)
      {
        DeleteTexture(i);
-@@ -1082,6 +1087,9 @@ void CLinuxRendererGLES::UnInit()
+@@ -1082,6 +1088,9 @@ void CLinuxRendererGLES::UnInit()
    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
    glFinish();
@@ -1546,7 +1617,7 @@ index 92b060b..21068e2 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1197,79 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1198,102 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -1585,11 +1656,34 @@ index 92b060b..21068e2 100644
 +      const bool ok=m_am9->Render(frame(slot.videoBuffer,meta.currentId),frame(meta.future.get(),meta.futureId),
 +                           slot.image.width,slot.image.height,meta.views,quality,meta.phase,
 +                           "/usr/share/kodi/am9/flownet.bin",ids);
-+      const GLenum err=glGetError();
-+      if (err!=GL_NO_ERROR)
++      if (m_am9->prior && !m_am9->reportedPrior)
 +      {
-+        m_am9->error="GL error "+std::to_string(err);
-+        return false;
++        CLog::Log(LOGWARNING,"AM9 GLES pre-existing GL error {} before MEMC",m_am9->prior);
++        m_am9->reportedPrior=true;
++      }
++      if (ok && meta.phase>0.025f &&
++          (meta.currentId!=m_am9->lastId || meta.phase!=m_am9->lastPhase))
++      {
++        auto& g=*m_am9;
++        g.lastId=meta.currentId;
++        g.lastPhase=meta.phase;
++        const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        if (!g.start || now-g.last>1.0)
++        {
++          g.start=now;
++          g.count=0;
++          CLog::Log(LOGINFO,"AM9 GLES interpolation active level={} views={} {}x{}",quality,
++                    meta.views,slot.image.width,slot.image.height);
++        }
++        else if (now-g.start>=5.0)
++        {
++          CLog::Log(LOGINFO,"AM9 GLES level={} interpolated submissions/s={:.2f}",quality,
++                    (g.count+1)/(now-g.start));
++          g.start=now;
++          g.count=0;
++        }
++        else ++g.count;
++        g.last=now;
 +      }
 +      return ok;
 +    };

@@ -1,9 +1,9 @@
 diff --git a/drivers/media/video_processor/video_dev/am9_capture.h b/drivers/media/video_processor/video_dev/am9_capture.h
 new file mode 100644
-index 0000000..e671307
+index 0000000..884574d
 --- /dev/null
 +++ b/drivers/media/video_processor/video_dev/am9_capture.h
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,240 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by amlvideo.c. Capture before the provider can recycle vf.
 + * No userspace physical addresses, no mapping of decoder memory.
@@ -22,7 +22,7 @@ index 0000000..e671307
 +#define AM9_ENABLE _IO('A', 0xe1)
 +#define AM9_ENABLE_RL _IO('A', 0xe3)
 +#define AM9_READ _IOW('A', 0xe2, struct am9_request)
-+#define AM9_BYTES (3840 * 1080 * 3 / 2)
++#define AM9_BYTES (3840 * 1088 * 3 / 2)
 +
 +struct am9_capture {
 +	struct ge2d_context_s *ctx;
@@ -149,7 +149,7 @@ index 0000000..e671307
 +	for (i = 0; i < 3; ++i) {
 +		u32 width = i ? w / 2 : w;
 +		u32 height = i ? h / 2 : h;
-+		u32 stride = width * a->views;
++		u32 stride = ALIGN(w * a->views, 16) >> (i != 0);
 +
 +		canvas_config(a->canvas[3], addr, stride, height,
 +			      CANVAS_ADDR_NOWRAP, CANVAS_BLKMODE_LINEAR);
@@ -180,8 +180,8 @@ index 0000000..e671307
 +	a->views = (vf->type & VIDTYPE_MVC) ? 2 : 1;
 +	a->width = vf->width;
 +	a->height = vf->height;
-+	if (a->width < 32 || a->width > 3840 / a->views || a->width % 16 ||
-+	    a->height < 32 || a->height > 1080 || a->height % 2)
++	if (a->width < 32 || a->width > 3840 / a->views || a->width % 2 ||
++	    a->height < 32 || a->height > 1088 || a->height % 2)
 +		return -ERANGE;
 +	ret = am9_blit(a, vf, 0);
 +	if (!ret && a->views == 2)
@@ -192,7 +192,9 @@ index 0000000..e671307
 +static int am9_read(struct am9_capture *a, unsigned long arg)
 +{
 +	struct am9_request r;
-+	u32 bytes;
++	u32 bytes, stride, visible, i;
++	u8 __user *dst;
++	u8 *src;
 +
 +	if (!a || !capable(CAP_SYS_ADMIN))
 +		return -EPERM;
@@ -200,13 +202,47 @@ index 0000000..e671307
 +		return -EFAULT;
 +	if (a->status)
 +		return a->status;
-+	if (r.index != a->index || r.width != a->width || r.height != a->height ||
-+	    r.views != a->views)
++	/* The decoder may report complete macroblocks, while Matroska
++	 * supplies the visible size. Only accept trailing alignment padding.
++	 */
++	if (r.index != a->index || r.views != a->views ||
++	    r.width < 32 || r.height < 32 || ((r.width | r.height) & 1) ||
++	    r.width > a->width || r.height > a->height ||
++	    (r.width != a->width && ALIGN(r.width, 16) != a->width) ||
++	    (r.height != a->height && ALIGN(r.height, 16) != a->height))
 +		return -ESTALE;
-+	bytes = a->width * a->height * a->views * 3 / 2;
++	stride = ALIGN(a->width * a->views, 16);
++	visible = r.width * r.views;
++	bytes = stride * a->height * 3 / 2;
 +	codec_mm_dma_flush(a->cpu, bytes, DMA_FROM_DEVICE);
 +	a->status = -EAGAIN;
-+	return copy_to_user(u64_to_user_ptr(r.pixels), a->cpu, bytes) ? -EFAULT : 0;
++	dst = u64_to_user_ptr(r.pixels);
++	src = a->cpu;
++	if (visible == stride && r.height == a->height)
++		return copy_to_user(dst, src, bytes) ? -EFAULT : 0;
++
++	/* Preserve the packed YUV420 ABI. Skip both the canvas padding
++	 * and each eye's individual coded border, without a second copy.
++	 */
++	for (i = 0; i < 3; ++i) {
++		u32 shift = i != 0;
++		u32 pitch = stride >> shift;
++		u32 rows = r.height >> shift;
++		u32 n = r.width >> shift;
++		u32 y, eye;
++
++		for (y = 0; y < rows; ++y) {
++			for (eye = 0; eye < a->views; ++eye) {
++				u8 *from = src + y * pitch + eye * (a->width >> shift);
++
++				if (copy_to_user(dst, from, n))
++					return -EFAULT;
++				dst += n;
++			}
++		}
++		src += pitch * (a->height >> shift);
++	}
++	return 0;
 +}
 diff --git a/drivers/media/video_processor/video_dev/amlvideo.c b/drivers/media/video_processor/video_dev/amlvideo.c
 index 6540278..e5363dc 100644

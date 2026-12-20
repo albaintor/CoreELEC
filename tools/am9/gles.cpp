@@ -35,9 +35,17 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  }
  for(int i=0;i<2;i++)for(float t:{0.f,.4f,.8f,.2f,.6f}){
    GLuint ids[3]{};
+   // Kodi may leave a pending GL_INVALID_VALUE and non-default unpack state.
+   glPixelStorei(GL_UNPACK_SKIP_PIXELS,2);
+   glPixelStorei(GL_UNPACK_SKIP_ROWS,1);
+   glPixelStorei(GL_UNPACK_ALIGNMENT,3);
    if(!gpu.Render(frames[i],frames[i+1],w,h,eyes,level,t,argv[1],ids)){
      std::cerr<<gpu.error<<std::endl;return 1;
    }
+   assert(gpu.prior==GL_INVALID_VALUE);
+   GLint saved;
+   glGetIntegerv(GL_UNPACK_SKIP_PIXELS,&saved);assert(saved==2);
+   glGetIntegerv(GL_UNPACK_SKIP_ROWS,&saved);assert(saved==1);
    for(int p=0;p<3;p++){
      int s=p?2:1;
      glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);

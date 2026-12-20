@@ -20,13 +20,15 @@ Le noyau intègre common_drivers au dépaquetage. Les sources edge264-mvc et les
 
 ## Décodage expérimental Amlogic
 
-Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi tente le VPU pour les sources éligibles de largeur multiple de 16 et de hauteur paire. Le pilote amlvideo convertit les surfaces avec GE2D pendant le retrait de l’image sur /dev/video10. Les deux vues MVC sont réunies côte à côte avant la restitution de la surface au décodeur. Le chemin conserve une copie du tampon YUV vers Kodi et le transfert des textures GLES. Les images protégées, entrelacées ou encore compressées sont refusées.
+Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi tente le VPU pour les sources éligibles de largeur et hauteur paires. Le pilote amlvideo convertit les surfaces avec GE2D pendant le retrait de l’image sur /dev/video10. Les deux vues MVC sont réunies côte à côte avant la restitution de la surface au décodeur. Le chemin conserve une copie du tampon YUV vers Kodi et le transfert des textures GLES. Les images protégées, entrelacées ou encore compressées sont refusées.
 
 En lecture, vérifier le journal avec la commande suivante.
 
 ```sh
 grep -E 'AM9 (VPU|MEMC|GLES|RIFE)' /storage/.kodi/temp/kodi.log | tail -20
 ```
+
+La ligne AM9 VPU selection donne les dimensions communiquées par le démultiplexeur. Le pilote accepte les tampons alignés sur 16 pixels jusqu’à 1088 lignes. Il retire le remplissage de chaque œil lorsque les dimensions visibles sont plus petites. AM9 GLES interpolation active signale la première soumission interpolée. La mesure interpolated submissions/s exclut les images source et ne mesure pas la cadence HDMI.
 
 La ligne AM9 VPU GE2D active confirme le transfert d’une image. Pour un MKV MVC 1080p, attendre 3840x1080 et views=2. Pour un SBS déjà assemblé, views=1 décrit la surface décodée unique. La moyenne mesure les appels qui ont retourné une image, y compris GE2D et la copie. Elle exclut le temps passé à attendre les données et le rendu GPU. En cas d’échec, AM9 VPU capture failed annonce une tentative de reprise logicielle avec les derniers paquets conservés. Une coupure est possible jusqu’à la prochaine image clé.
 
