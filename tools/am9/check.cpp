@@ -86,30 +86,4 @@ int main(int argc,char** argv)
     assert(decoded==32 && distinct>0);
     mvc.Reset();
   }
-  constexpr int W=3840,H=1080;
-  Bytes l(W*H*3/2),r(l.size()),o(l.size());
-  auto image=[](Bytes& b){return AM9::Image{{b.data(),b.data()+W*H,b.data()+W*H*5/4},{W,W/2,W/2}};};
-  auto a=image(l),b=image(r),dst=image(o);
-  for (int y=0;y<H;++y)
-    for (int x=0;x<W;++x)
-    {
-      int base=x>=W/2?160:16;
-      l[y*W+x]=base+((x*13+y*7)%67);
-      r[y*W+x]=base+(((x+59)*13+y*7)%67);
-    }
-  for (int level:{1,2,3})
-  {
-    AM9::Motion motion;
-    motion.Estimate(a,b,W,H,2,level);
-    for (double t:{0.,.2,.4,.6,.8})
-    {
-      motion.Render(a,b,dst,t);
-      for (int y=0;y<H;++y)
-        for (int x=0;x<W;++x)
-          assert((o[y*W+x]>=128)==(x>=W/2));
-      if (!t) assert(o==l);
-      if (t==.4) assert(o!=l && o!=r);
-    }
-    std::cout<<"SBS level "<<level<<" OK"<<std::endl;
-  }
 }

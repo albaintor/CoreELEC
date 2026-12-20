@@ -11,7 +11,7 @@ PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/CoreELEC/xbmc/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libfmt lirc libfstrcmp flatbuffers:host flatbuffers libudfread spdlog obu_util libdovi"
 PKG_DEPENDS_HOST="toolchain"
-PKG_DEPENDS_UNPACK="edge264mvc"
+PKG_DEPENDS_UNPACK="edge264mvc am9rife"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
@@ -354,6 +354,8 @@ post_make_target() {
 }
 
 post_makeinstall_target() {
+  install -Dm644 "$(get_build_dir am9rife)/models/rife-v4.6/flownet.bin" "${INSTALL}/usr/share/kodi/am9/flownet.bin"
+  install -Dm644 "$(get_build_dir am9rife)/LICENSE" "${INSTALL}/usr/share/licenses/am9rife/LICENSE"
   install -Dm644 "$(get_build_dir edge264mvc)/LICENSE_BSD.txt" \
     "${INSTALL}/usr/share/licenses/edge264mvc/LICENSE_BSD.txt"
 

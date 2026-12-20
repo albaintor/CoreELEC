@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <EGL/egl.h>
+#include "AM9GLES.h"
+#include <iostream>
+#include <cstdio>
+#include <cassert>
+int main(int argc,char** argv){
+auto d=eglGetDisplay(EGL_DEFAULT_DISPLAY);
+assert(eglInitialize(d,nullptr,nullptr));
+EGLConfig cfg;EGLint count;
+EGLint attrs[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,EGL_NONE};
+assert(eglChooseConfig(d,attrs,&cfg,1,&count));
+EGLint ca[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
+auto c=eglCreateContext(d,cfg,EGL_NO_CONTEXT,ca);
+assert(eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,c));
+using namespace AM9;
+assert(argc==2);
+GPU gpu;
+GLuint fbo;glGenFramebuffers(1,&fbo);
+glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+for(int eyes:{1,2})for(int level=1;level<=4;level++){
+ const int w=128*eyes,h=64;
+ GPU::Frame frames[3];
+ std::vector<uint8_t> data[3][3];
+ for(int i=0;i<3;i++){
+   frames[i].serial=i+1;
+   for(int p=0;p<3;p++){
+     int s=p?2:1,stride=w/s+8;
+     auto& v=data[i][p];v.resize(stride*h/s);
+     for(int y=0;y<h/s;y++)for(int x=0;x<w/s;x++)
+       v[stride*y+x]=(x*s>=128?135:20)+(p?30*p:((x%128>=40+i*6 && x%128<80+i*6)?90:0));
+     frames[i].stride[p]=stride;
+     frames[i].plane[p]=v.data();
+   }
+ }
+ for(int i=0;i<2;i++)for(float t:{0.f,.4f,.8f,.2f,.6f}){
+   GLuint ids[3]{};
+   if(!gpu.Render(frames[i],frames[i+1],w,h,eyes,level,t,argv[1],ids)){
+     std::cerr<<gpu.error<<std::endl;return 1;
+   }
+   for(int p=0;p<3;p++){
+     int s=p?2:1;
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);
+     std::vector<uint8_t> pix(w*h*4);
+     glReadPixels(0,0,w/s,h/s,GL_RGBA,GL_UNSIGNED_BYTE,pix.data());
+     assert(glGetError()==GL_NO_ERROR);
+     for(int y=0;y<h/s;y++)for(int x=0;x<w/s;x++){
+       int z=pix[(y*w/s+x)*4];
+       assert(x*s>=128 ? z>=134 : z<=111);
+       if(p)assert(z==(x*s>=128?135:20)+30*p);
+     }
+     if(!p && t==.8f)assert(pix[(32*w+41+i*6)*4]<109);
+   }
+ }
+ gpu.Clear();
+ std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
+}
+}
