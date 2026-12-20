@@ -97,10 +97,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..e8b0e0e
+index 0000000..a2ed772
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,403 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -128,7 +128,7 @@ index 0000000..e8b0e0e
 +  MVC stereo;
 +  AM9FrameInfo pair;
 +  inline static std::atomic<uint64_t> serial{1};
-+  uint64_t currentId{};
++  uint64_t currentId{}, streamId{serial.fetch_add(1)}, outputId{};
 +  bool cut{};
 +  VideoPicture a{}, b{};
 +  double next{}, interval{}, source{};
@@ -475,6 +475,9 @@ index 0000000..e8b0e0e
 +    out->CopyRef(a);
 +    out->qp_table=nullptr;
 +    out->am9=pair;
++    out->am9.streamId=streamId;
++    out->am9.outputId=++outputId;
++    out->am9.targetFps=double(DVD_TIME_BASE)/interval;
 +    out->am9.phase=cut ? 0.0f : static_cast<float>(std::clamp((next-a.pts)/(b.pts-a.pts),0.0,1.0));
 +    out->pts=next;
 +    out->dts=DVD_NOPTS_VALUE;
@@ -827,17 +830,18 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..d16afdc 100644
+index 8e15f89..c6f92d9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-@@ -42,8 +42,17 @@ struct DoviRpu
+@@ -42,8 +42,18 @@ struct DoviRpu
  };
 
  // should be entirely filled by all codecs
 +struct AM9FrameInfo
 +{
 +  std::shared_ptr<CVideoBuffer> future;
-+  uint64_t currentId{}, futureId{};
++  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
++  double targetFps{};
 +  int views{1}, quality{};
 +  float phase{};
 +};
@@ -848,7 +852,7 @@ index 8e15f89..d16afdc 100644
  public:
    VideoPicture() = default;
    ~VideoPicture();
-@@ -191,6 +200,7 @@ public:
+@@ -191,6 +201,7 @@ public:
     * should return codecs name
     */
    virtual const char* GetName() = 0;
@@ -1118,10 +1122,10 @@ index 0000000..8b6ebd9
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..f0df230
+index 0000000..7582176
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,407 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1138,7 +1142,9 @@ index 0000000..f0df230
 +    int stride[3]{};
 +  };
 +  // Keep the previous pair resident while the next source is uploaded.
-+  Tex src[3][3],output[3],flow,clean;
++  // Alternate reconstruction targets while Kodi samples the previous image.
++  Tex src[3][3],targets[2][3],flow,clean;
++  int writeIndex{};
 +  int nextSlot{};
 +  float cachedPhase{-1.0f};
 +  uint64_t keys[3]{},fieldA{},fieldB{};
@@ -1150,7 +1156,18 @@ index 0000000..f0df230
 +  bool failed{},rifeReady{},reportedPrior{};
 +  GLenum prior{};
 +  uint64_t lastId{};
-+  float lastPhase{};
++  uint64_t windowId{},streamId{};
++  int ceiling{4};
++  static int NextLevel(int quality,double target,double display,double elapsed,
++                       uint64_t produced,unsigned submitted)
++  {
++    // Only react to missing output slots during sustained normal-speed playback.
++    if(quality<=1 || elapsed<5.0 || target<49.0 || display<target*.97 ||
++       produced<elapsed*target*.90 || produced>elapsed*target*1.10 ||
++       submitted>=produced*.90 || submitted>=elapsed*target*.90)
++      return quality;
++    return quality>2 ? 2 : 1;
++  }
 +  double start{},last{};
 +  unsigned count{},total{},late{};
 +  double maxGap{};
@@ -1172,7 +1189,7 @@ index 0000000..f0df230
 +  void Clear()
 +  {
 +    for(auto& set:src)for(auto& t:set)t.Clear();
-+    for(auto& t:output)t.Clear();
++    for(auto& set:targets)for(auto& t:set)t.Clear();
 +    clean.Clear();filter.Clear();flow.Clear();net.Clear();search.Clear();warp.Clear();
 +    if(fbo)glDeleteFramebuffers(1,&fbo);
 +    fbo=0;keys[0]=keys[1]=keys[2]=fieldA=fieldB=0;
@@ -1192,11 +1209,14 @@ index 0000000..f0df230
 +    {
 +      int s=p?2:1;
 +      for(auto& set:src)set[p].Init(w/s,h/s,GL_R8);
-+      output[p].Init(w/s,h/s,GL_R8);
-+      // Kodi's planar shader samples Y.r, U.g and V.a.
-+      if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
++      for(auto& output:targets)
++      {
++        output[p].Init(w/s,h/s,GL_R8);
++        // Kodi's planar shader samples Y.r, U.g and V.a.
++        if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
++      }
 +    }
-+    const int block=quality==3?16:32;
++    const int block=32;
 +    flow.Init(((w/eyes+block-1)/block)*eyes,(h+block-1)/block,GL_RGBA8);
 +    if(!Check("texture allocation"))return false;
 +    if(!search.Init(R"(
@@ -1212,13 +1232,12 @@ index 0000000..f0df230
 +const vec2 balancedOffsets[12]=vec2[12](
 + vec2(-13,6),vec2(6,-6),vec2(-5,-7),vec2(0,-2),vec2(3,4),vec2(-9,1),
 + vec2(12,-1),vec2(9,8),vec2(-19,-3),vec2(-2,9),vec2(16,-9),vec2(20,3));
-+vec2 ref[12];
++vec2 ref[8];
 +float cost(vec2 p,vec2 v){
 + float e=0.;
-+ for(int i=0;i<12;i++){
++ for(int i=0;i<8;i++){
 +   if(i>=6 && level==1)break;
-+   if(i>=8 && level==2)break;
-+   vec2 q=p+(level==2?balancedOffsets[i]:offsets[i]);
++   vec2 q=p+(level>=2?balancedOffsets[i]:offsets[i]);
 +   vec2 diff=abs(ref[i]-vec2(luma(b,q+v),luma(a,q-v)));
 +   e+=dot(min(diff,vec2(.24)),vec2(1.));
 + }
@@ -1229,15 +1248,14 @@ index 0000000..f0df230
 + float ew=size.x/float(eyes);
 + lo=vec2(floor(p.x/ew)*ew,0.)+.5;hi=lo+vec2(ew,size.y)-1.;
 + vec2 v=vec2(0.);float best=0.;
-+ for(int i=0;i<12;i++){
++ for(int i=0;i<8;i++){
 +   if(i>=6 && level==1)break;
-+   if(i>=8 && level==2)break;
-+   vec2 q=p+(level==2?balancedOffsets[i]:offsets[i]);
++   vec2 q=p+(level>=2?balancedOffsets[i]:offsets[i]);
 +   ref[i]=vec2(luma(a,q),luma(b,q));
 +   best+=2.*min(abs(ref[i].x-ref[i].y),.24);
 + }
 + if(best>.02){
-+   if(level==2){
++   if(level>=2){
 +     float bestSeed=best;
 +     vec2 seed=vec2(0.);
 +     for(int axis=0;axis<2 && bestSeed>.01;axis++)
@@ -1257,15 +1275,10 @@ index 0000000..f0df230
 +     float trial=cost(p,seed);
 +     if(trial<best){best=trial;v=seed;}
 +   }
-+   if(level==3)for(int i=-4;i<=4;i++){
-+     if(i==0)continue;
-+     vec2 d=vec2(float(i)*8.,0.);
-+     float e=cost(p,d);if(e<best){best=e;v=d;}
-+   }
 +   const vec2 dirs[4]=vec2[4](vec2(-1,0),vec2(1,0),vec2(0,-1),vec2(0,1));
 +   for(int k=16;k>0;k/=2){
 +     if(best<.005)break;
-+     if(level==2 && k>4)continue;
++     if(level>=2 && k>4)continue;
 +     vec2 prev=v;
 +     for(int i=0;i<4;i++){
 +
@@ -1274,16 +1287,17 @@ index 0000000..f0df230
 +     }
 +   }
 + }
-+ if(level==2)result=vec4((v+128.)/255.,1.-smoothstep(.2,2.4,best),min(best/3.84,1.));
++ if(level>=2)result=vec4((v+128.)/255.,1.-smoothstep(.2,2.4,best),min(best/3.84,1.));
 + else result=(vec4(v,-v)+128.)/255.;
 +})",error))return false;
-+    if(quality==2)
++    if(quality==2 || quality==3)
 +    {
 +      // HMC's coarse/fine flow and confidence weighting adapted to GLES.
-+      // Refine once at half block spacing, sharing visibility across Y/U/V.
-+      clean.Init(flow.w*2,flow.h*2,GL_RGBA8);
++      // Refine once at half or third block spacing, sharing visibility across Y/U/V.
++      clean.Init(flow.w*quality,flow.h*quality,GL_RGBA8);
 +      if(!filter.Init(R"(
 +uniform sampler2D field,a,b;
++uniform float subdivision;
 +uniform int eyes;
 +out vec4 result;
 +vec2 low,high,scale;
@@ -1301,7 +1315,7 @@ index 0000000..f0df230
 +}
 +void main(){
 + ivec2 dim=textureSize(field,0);
-+ vec2 center=gl_FragCoord.xy*.5,uv=center/vec2(dim);
++ vec2 center=gl_FragCoord.xy/subdivision,uv=center/vec2(dim);
 + int w=dim.x/eyes,x0=int(center.x)/w*w;
 + ivec2 lo=ivec2(x0,0),hi=ivec2(x0+w-1,dim.y-1);
 + scale=1./vec2(textureSize(a,0));
@@ -1330,6 +1344,7 @@ index 0000000..f0df230
 +   }
 + }
 + float trust=confidence*(1.-smoothstep(.035,.16,err.y));
++ if(trust<.08 && err.y>.15)v=vec2(0.);
 + float fallback=.70*(1.-smoothstep(.07,.21,nativeDiff));
 + result=vec4((v+128.)/255.,trust,fallback);
 +})",error))return false;
@@ -1456,7 +1471,7 @@ index 0000000..f0df230
 +    if(!Check("next upload"))return false;
 +    if(fieldA==a.serial && fieldB==b.serial && cachedPhase==phase)
 +    {
-+      for(int p=0;p<3;p++)ids[p]=output[p].id;
++      for(int p=0;p<3;p++)ids[p]=targets[writeIndex][p].id;
 +      return true;
 +    }
 +    if(fieldA!=a.serial || fieldB!=b.serial)
@@ -1474,26 +1489,29 @@ index 0000000..f0df230
 +        glUniform2f(search.Loc("size"),w,h);glUniform2f(search.Loc("grid"),flow.w,flow.h);
 +        glUniform1i(search.Loc("eyes"),eyes);glUniform1i(search.Loc("level"),level);
 +        if(!search.Draw(flow))return false;
-+        if(level==2)
++        if(level>=2)
 +        {
 +          filter.Use();
 +          filter.Bind("field",0,flow);
 +          filter.Bind("a",1,src[i][0]);
 +          filter.Bind("b",2,src[j][0]);
 +          glUniform1i(filter.Loc("eyes"),eyes);
++          glUniform1f(filter.Loc("subdivision"),float(level));
 +          if(!filter.Draw(clean))return false;
 +        }
 +      }
 +      if(!Check(stage))return false;
 +      fieldA=a.serial;fieldB=b.serial;
 +    }
++    writeIndex^=1;
++    auto& output=targets[writeIndex];
 +    stage="YUV reconstruction";
 +    warp.Use();
 +    glUniform1f(warp.Loc("phase"),phase);
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
 +    glUniform1i(warp.Loc("neural"),rifeReady);
-+    glUniform1i(warp.Loc("balanced"),level==2);
++    glUniform1i(warp.Loc("balanced"),level==2 || level==3);
 +    // U and V share coordinates, confidence and visibility. Render together.
 +    warp.Bind("av",3,src[i][2]);warp.Bind("bv",4,src[j][2]);
 +    for(int p=0;p<2;p++)
@@ -1502,7 +1520,7 @@ index 0000000..f0df230
 +      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
 +      for(int eye=0;eye<(rifeReady?eyes:1);++eye)
 +      {
-+        warp.Bind("flow",2,rifeReady?net.result[eye]:(level==2?clean:flow));
++        warp.Bind("flow",2,rifeReady?net.result[eye]:(level>=2?clean:flow));
 +        int extent=output[p].w/(rifeReady?eyes:1);
 +        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
 +      }
@@ -1717,7 +1735,7 @@ index 0000000..b80b5c5
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..f178799 100644
+index 92b060b..e291542 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,8 @@
@@ -1764,7 +1782,7 @@ index 92b060b..f178799 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1198,111 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1198,131 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -1785,6 +1803,14 @@ index 92b060b..f178799 100644
 +  if (meta.future && slot.videoBuffer && m_currentField == FIELD_FULL && m_format == AV_PIX_FMT_YUV420P)
 +  {
 +    if (!m_am9) m_am9 = std::make_unique<AM9::GPU>();
++    if (m_am9->streamId!=meta.streamId)
++    {
++      m_am9->streamId=meta.streamId;
++      m_am9->ceiling=meta.quality;
++      m_am9->start=0;
++      m_am9->lastId=0;
++      m_am9Fallback=false;
++    }
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
 +    {
 +      AM9::GPU::Frame f;
@@ -1808,16 +1834,16 @@ index 92b060b..f178799 100644
 +        CLog::Log(LOGWARNING,"AM9 GLES pre-existing GL error {} before MEMC",m_am9->prior);
 +        m_am9->reportedPrior=true;
 +      }
-+      if (ok &&
-+          (meta.currentId!=m_am9->lastId || meta.phase!=m_am9->lastPhase))
++      if (ok && meta.outputId!=m_am9->lastId)
 +      {
 +        auto& g=*m_am9;
-+        g.lastId=meta.currentId;
-+        g.lastPhase=meta.phase;
++        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;
++        g.lastId=meta.outputId;
 +        const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-+        if (!g.start || now-g.last>1.0)
++        if (!g.start || discontinuity || now-g.last>0.5)
 +        {
 +          g.start=now;
++          g.windowId=meta.outputId;
 +          g.total=g.count=g.late=0;
 +          g.maxGap=0;
 +          CLog::Log(LOGINFO,"AM9 GLES ready level={} views={} {}x{}",quality,
@@ -1832,8 +1858,19 @@ index 92b060b..f178799 100644
 +          if (meta.phase>0.025f) ++g.count;
 +          if (now-g.start>=5.0)
 +          {
-+            CLog::Log(LOGINFO,"AM9 GLES level={} submitted/s={:.2f} interpolated/s={:.2f} gaps>25ms={} maxGap={:.1f}ms",
-+                      quality,g.total/(now-g.start),g.count/(now-g.start),g.late,g.maxGap);
++            const double seconds=now-g.start;
++            const double display=CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++            const auto produced=meta.outputId-g.windowId;
++            CLog::Log(LOGINFO,"AM9 GLES level={} submitted/s={:.2f} interpolated/s={:.2f} gaps>25ms={} maxGap={:.1f}ms generated/s={:.2f} skipped={} display={:.3f}",
++                      quality,g.total/seconds,g.count/seconds,g.late,g.maxGap,
++                      double(produced)/seconds,produced-g.total,display);
++            const int nextLevel=AM9::GPU::NextLevel(quality,meta.targetFps,display,seconds,produced,g.total);
++            if (nextLevel<quality)
++            {
++              g.ceiling=nextLevel;
++              CLog::Log(LOGWARNING,"AM9 GLES cadence fallback {} -> {} requested={}",quality,nextLevel,meta.quality);
++            }
++            g.windowId=meta.outputId;
 +            g.start=now;
 +            g.total=g.count=g.late=0;
 +            g.maxGap=0;
@@ -1847,8 +1884,9 @@ index 92b060b..f178799 100644
 +    {
 +      slot.videoBuffer->SyncStart();
 +      meta.future->SyncStart();
-+      restore.active=render(m_am9Fallback && meta.quality==4 ? 1 : meta.quality);
-+      if (!restore.active && meta.quality==4 && !m_am9Fallback)
++      const int effective=m_am9Fallback ? 1 : std::min(meta.quality,m_am9->ceiling);
++      restore.active=render(effective);
++      if (!restore.active && effective==4)
 +      {
 +        CLog::Log(LOGWARNING,"AM9 RIFE unavailable, using Fast GLES: {}",m_am9->error);
 +        m_am9Fallback=true;

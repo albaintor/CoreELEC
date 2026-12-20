@@ -24,6 +24,14 @@ auto c=eglCreateContext(d,cfg,EGL_NO_CONTEXT,ca);
 assert(eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,c));
 using namespace AM9;
 assert(argc==2);
+assert(GPU::NextLevel(4,59.94,59.94,5.,300,120)==2);
+assert(GPU::NextLevel(3,59.94,59.94,5.,300,120)==2);
+assert(GPU::NextLevel(2,59.94,59.94,5.,300,190)==1);
+assert(GPU::NextLevel(1,59.94,59.94,5.,300,120)==1);
+assert(GPU::NextLevel(3,59.94,23.976,5.,300,120)==3);
+assert(GPU::NextLevel(3,59.94,59.94,5.,120,120)==3);
+assert(GPU::NextLevel(3,59.94,59.94,5.,300,295)==3);
+assert(GPU::NextLevel(3,50.,50.,5.,250,240)==3);
 GPU gpu;
 GLuint fbo;glGenFramebuffers(1,&fbo);
 glBindFramebuffer(GL_FRAMEBUFFER,fbo);
@@ -72,7 +80,7 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
 }
-for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
+for(int profile:{2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
  const int w=320,h=180;
  GPU::Frame frames[2];
  std::vector<uint8_t> data[2][3];
@@ -88,9 +96,9 @@ for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
  int error=0,ghost=0,n=0;
  for(int k=1;k<5;++k){
    GLuint ids[3]{};
-   assert(gpu.Render(frames[0],frames[1],w,h,1,2,k*.2f,argv[1],ids));
+   assert(gpu.Render(frames[0],frames[1],w,h,1,profile,k*.2f,argv[1],ids));
    GLuint repeat[3]{};
-   assert(gpu.Render(frames[0],frames[1],w,h,1,2,k*.2f,argv[1],repeat));
+   assert(gpu.Render(frames[0],frames[1],w,h,1,profile,k*.2f,argv[1],repeat));
    for(int plane=0;plane<3;plane++)assert(ids[plane]==repeat[plane]);
    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
    std::vector<uint8_t> pix(w*h*4);
@@ -103,7 +111,7 @@ for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2}){
  }
  assert(double(error)/n < (mode==2?6.0:16.0));
  assert(ghost<1300);
- std::cout<<"Balanced step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
+ std::cout<<(profile==2?"Balanced":"Detail")<<" step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
  gpu.Clear();
 }
 }
