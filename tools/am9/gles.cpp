@@ -147,6 +147,52 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
 }
+// Feed known midpoint vectors with a common bias and a scale error. The
+// lower half moves vertically in the opposite direction to the upper half.
+for(int h:{360,1080})for(int speed:{0,1,2}){
+ const int w=h*16/9;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ auto pixel=[&](int x,int y,int k){
+   int v=y+(y<h/2?-1:1)*k*speed+256;
+   return 32+((v/9+x/13)%2)*130+(v*3+x*5)%48;
+ };
+ for(int i=0;i<2;++i){
+   frames[i].serial=101+i;
+   for(int p=0;p<3;++p){
+     int s=p?2:1;
+     data[i][p].assign(w*h/s/s,128);
+     frames[i].plane[p]=data[i][p].data();frames[i].stride[p]=w/s;
+   }
+   for(int y=0;y<h;y++)for(int x=0;x<w;x++)data[i][0][w*y+x]=pixel(x,y,5*i);
+ }
+ std::vector<float> f(256*64*4,.5f);
+ for(int y=0;y<64;y++)for(int x=0;x<128;x++){
+   float* v=&f[(256*y+x)*4];
+   v[0]=-.22f;v[2]=.04f;
+   float dy=(y<32?1.f:-1.f)*speed*2.5f*64/h;
+   v[1]=-dy-.13f;v[3]=dy+.07f;
+ }
+ gpu.adlaData=f.data();
+ int n=0,error=0;
+ for(float t:{.4f,.8f,.2f,.6f}){
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,1,1,t,argv[1],ids));
+   assert(gpu.useExternal);
+   glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+   std::vector<uint8_t> pix(w*h*4);
+   glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pix.data());
+   assert(glGetError()==GL_NO_ERROR);
+   for(int y=24;y<h-24;y++)for(int x=24;x<w-24;x++){
+     if(abs(y-h/2)<24)continue;
+     error+=abs(int(pix[(y*w+x)*4])-pixel(x,y,int(t*5+.5f)));n++;
+   }
+ }
+ assert(double(error)/n<(speed?5.:.1));
+ std::cout<<"ADLA synthetic h="<<h<<" dy="<<5*speed<<" MAE "<<double(error)/n<<std::endl;
+ gpu.adlaData=nullptr;
+ gpu.Clear();
+}
 for(int profile:{1,2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2,3}){
  const int w=320,h=180;
  GPU::Frame frames[2];

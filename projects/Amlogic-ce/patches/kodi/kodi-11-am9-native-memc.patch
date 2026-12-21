@@ -155,10 +155,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..bd6b080
+index 0000000..491462c
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,128 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Motion.h"
@@ -254,17 +254,29 @@ index 0000000..bd6b080
 +    const int w=width/eyes;
 +    const float ratio=float(w)/(2.f*h);
 +    const float fitX=std::min(1.f,ratio),fitY=std::min(1.f,1.f/ratio);
++    // Spread four 2x2 samples across each footprint instead of letting
++    // high-frequency detail alias into apparent motion in the NPU input.
++    const int dx=std::max(0,int(w/(128.f*fitX)*.25f));
++    const int dy=std::max(0,int(h/(64.f*fitY)*.25f));
 +    float* dest=job.pixels.data();
 +    for(int eye=0;eye<eyes;eye++)for(auto* img:{&a,&b})
 +      for(int y=0;y<64;y++)for(int x=0;x<128;x++,dest+=3)
 +      {
 +        float u=((x+.5f)/128-.5f)/fitX+.5f,v=((y+.5f)/64-.5f)/fitY+.5f;
 +        if(u<0 || u>=1 || v<0 || v>=1)continue;
-+        int i=eye*w+std::min(w-2,int(u*w)&~1),j=std::min(h-2,int(v*h)&~1);
-+        auto* p=img->plane[0]+j*img->stride[0]+i;
-+        float l=(.25f*(p[0]+p[1]+p[img->stride[0]]+p[img->stride[0]+1])-16.f)/219.f;
-+        float cb=(img->plane[1][j/2*img->stride[1]+i/2]-128.f)/255.f;
-+        float cr=(img->plane[2][j/2*img->stride[2]+i/2]-128.f)/255.f;
++        int sum=0,uSum=0,vSum=0;
++        for(int sy:{-dy,dy})for(int sx:{-dx,dx})
++        {
++          int i=eye*w+std::clamp((int(u*w)+sx)&~1,0,w-2);
++          int j=std::clamp((int(v*h)+sy)&~1,0,h-2);
++          auto* p=img->plane[0]+j*img->stride[0]+i;
++          sum+=p[0]+p[1]+p[img->stride[0]]+p[img->stride[0]+1];
++          uSum+=img->plane[1][j/2*img->stride[1]+i/2];
++          vSum+=img->plane[2][j/2*img->stride[2]+i/2];
++        }
++        float l=(sum/16.f-16.f)/219.f;
++        float cb=(uSum/4.f-128.f)/255.f;
++        float cr=(vSum/4.f-128.f)/255.f;
 +        dest[0]=std::clamp(l+1.79274f*cr,0.f,1.f);
 +        dest[1]=std::clamp(l-.21325f*cb-.53291f*cr,0.f,1.f);
 +        dest[2]=std::clamp(l+2.1124f*cb,0.f,1.f);
@@ -1453,10 +1465,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..4adc767
+index 0000000..6c8b9d0
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,637 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1474,7 +1486,8 @@ index 0000000..4adc767
 +  };
 +  // Keep the previous pair resident while the next source is uploaded.
 +  // Alternate reconstruction targets while Kodi samples the previous image.
-+  Tex external[2];
++  Tex external[2],trajectory[2];
++  Pass stabilize;
 +  const float* adlaData{};
 +  bool useExternal{},reportedAdla{};
 +  unsigned used{},missed{};
@@ -1547,6 +1560,8 @@ index 0000000..4adc767
 +    for(auto& set:targets)for(auto& t:set)t.Clear();
 +    for(auto& t:fine)t.Clear();
 +    for(auto& t:external)t.Clear();
++    for(auto& t:trajectory)t.Clear();
++    stabilize.Clear();
 +    reportedAdla=useExternal=false;used=missed=0;
 +    directions.Clear();refine.Clear();
 +    seeds.Clear();scan.Clear();
@@ -1795,7 +1810,18 @@ index 0000000..4adc767
 + vec2 base=vec2(eye/count,0.),end=base+vec2(1./count,1.);
 + vec2 guard=.5/vec2(textureSize(flow,0)),da,db;
 + float blend=phase;
-+ if(neural!=0){
++ if(neural==3){
++   vec2 local=vec2(uv.x*count-eye,uv.y);
++   vec4 f=texture(flow,local);
++   // Reproject to the midpoint before sampling the trajectory at this phase.
++   vec2 atMid=local+(.5-phase)*f.xy*vec2(count,1.)/size;
++   f=texture(flow,atMid);
++   vec2 v=f.xy/size;
++   da=-phase*v;db=(1.-phase)*v;
++   float m=1.-f.z;
++   float visibility=mix(phase,m,1.-abs(2.*phase-1.));
++   blend=mix(step(.5,visibility),visibility,f.w);
++ }else if(neural!=0){
 +   vec2 loc=clamp(((vec2(uv.x*count-eye,uv.y)-.5)*fit+.5)*vec2(.5,1.),guard,vec2(.5,1.)-guard);
 +   vec4 offsets=texture(flow,loc);
 +   vec2 scaling=fit*vec2(count*.5,1.)*vec2(textureSize(flow,0));
@@ -1825,6 +1851,73 @@ index 0000000..4adc767
 +      if(!rifeReady)return false;
 +    }
 +    return true;
++  }
++
++  // Midpoint RIFE can move both samples in the same direction. Keep their
++  // separation, then validate the trajectory against the original luma.
++  bool Stabilize(int i,int j,int eye)
++  {
++    if(!stabilize.id && !stabilize.Init(R"(
++uniform sampler2D a,b,raw;
++uniform vec2 grid,fit;
++uniform int eye,eyes;
++out vec4 result;
++vec2 p,px,lo,hi;
++float diff(vec2 offset,vec2 v){
++ vec2 x=p+offset*px;
++ return min(.2,abs(texture(a,clamp(x-.5*v*px,lo,hi)).r-
++                   texture(b,clamp(x+.5*v*px,lo,hi)).r));
++}
++float cost(vec2 v){
++ return .2*(diff(vec2(0),v)+diff(vec2(-3,-2),v)+diff(vec2(2,-3),v)
++           +diff(vec2(-2,3),v)+diff(vec2(3,2),v));
++}
++void main(){
++ vec2 uv=gl_FragCoord.xy/grid;
++ vec2 dim=vec2(textureSize(a,0));
++ px=1./dim;
++ lo=vec2(float(eye)/float(eyes),0)+.5*px;
++ hi=vec2(float(eye+1)/float(eyes),1)-.5*px;
++ p=vec2((uv.x+float(eye))/float(eyes),uv.y);
++ vec2 guard=.5/vec2(textureSize(raw,0));
++ vec2 loc=clamp(((uv-.5)*fit+.5)*vec2(.5,1.),guard,vec2(.5,1.)-guard);
++ vec4 f=texture(raw,loc);
++ vec2 seed=(f.zw-f.xy)*dim/(fit*vec2(128.*float(eyes),64.));
++ float mask=texture(raw,loc+vec2(.5,0)).r;
++ float nativeError=cost(vec2(0));
++ if(nativeError<.006 && length(seed)<5.){result=vec4(0.,0.,.5,1.);return;}
++ vec2 v=seed;
++ float best=cost(v);
++ // Close matches need no local search. Prefer the neural estimate on ties.
++ if(best>.005){
++   vec2 center=round(seed);
++   int radius=dim.y>720.?4:1;
++   for(int stepSize=radius;stepSize>0;stepSize/=2){
++     for(int k=0;k<9;k++){
++       vec2 trial=center+vec2(k%3-1,k/3-1)*float(stepSize);
++       float e=cost(trial)+.001*length(trial-seed);
++       if(e<best){best=e;v=trial;}
++     }
++     if(best<.005)break;
++     center=round(v);
++   }
++ }
++ if(nativeError+.002<best || (nativeError<.004 && length(v)<1.5)){
++   v=vec2(0);best=nativeError;mask=.5;
++ }
++ result=vec4(v,mask,1.-smoothstep(.025,.12,best));
++})",error))return false;
++    auto& t=trajectory[eye];
++    if(!t.id)t.Init((width/views+11)/12,(height+11)/12,GL_RGBA16F);
++    stabilize.Use();
++    stabilize.Bind("a",0,src[i][0]);
++    stabilize.Bind("b",1,src[j][0]);
++    stabilize.Bind("raw",2,external[eye]);
++    glUniform1i(stabilize.Loc("eye"),eye);
++    glUniform1i(stabilize.Loc("eyes"),views);
++    glUniform2f(stabilize.Loc("grid"),t.w,t.h);
++    glUniform2f(stabilize.Loc("fit"),net.fitX,net.fitY);
++    return stabilize.Draw(t);
 +  }
 +
 +  bool Upload(int slot,const Frame& frame)
@@ -1935,9 +2028,11 @@ index 0000000..4adc767
 +        net.fitY=std::min(1.f,1.f/ratio);
 +        for(int eye=0;eye<eyes;eye++)
 +        {
++          glActiveTexture(GL_TEXTURE0);
 +          if(!external[eye].id)external[eye].Init(256,64,GL_RGBA16F);
 +          glBindTexture(GL_TEXTURE_2D,external[eye].id);
 +          glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,64,GL_RGBA,GL_FLOAT,adlaData+eye*128*64*8);
++          if(!Stabilize(i,j,eye))return false;
 +        }
 +      }
 +      else if(rifeReady)
@@ -1987,7 +2082,7 @@ index 0000000..4adc767
 +    glUniform1f(warp.Loc("phase"),phase);
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
-+    glUniform1i(warp.Loc("neural"),useExternal?1:rifeReady?(precise?2:1):0);
++    glUniform1i(warp.Loc("neural"),useExternal?3:rifeReady?(precise?2:1):0);
 +    glUniform2f(warp.Loc("fit"),net.fitX,net.fitY);
 +
 +    // U and V share coordinates, confidence and visibility. Render together.
@@ -1998,7 +2093,7 @@ index 0000000..4adc767
 +      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
 +      for(int eye=0;eye<((rifeReady || useExternal)?eyes:1);++eye)
 +      {
-+        warp.Bind("flow",2,useExternal?external[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
++        warp.Bind("flow",2,useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
 +        int extent=output[p].w/((rifeReady || useExternal)?eyes:1);
 +        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
 +      }
@@ -2240,7 +2335,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..89387f4 100644
+index 92b060b..84ca4be 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,9 @@
@@ -2288,7 +2383,7 @@ index 92b060b..89387f4 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1199,192 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1199,193 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -2362,7 +2457,7 @@ index 92b060b..89387f4 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={}",meta.views);
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} stabilized=1",meta.views);
 +          }
 +        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;
@@ -2373,6 +2468,7 @@ index 92b060b..89387f4 100644
 +          g.start=now;
 +          g.windowId=meta.outputId;
 +          g.total=g.count=g.late=0;
++          g.used=g.missed=0;
 +          g.maxGap=0;
 +          CLog::Log(LOGINFO,"AM9 GLES ready level={} views={} {}x{} adaptive={} fine={}",quality,
 +                    meta.views,slot.image.width,slot.image.height,g.adaptive,g.Depth());
