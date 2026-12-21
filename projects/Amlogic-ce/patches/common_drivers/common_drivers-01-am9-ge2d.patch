@@ -1,9 +1,9 @@
 diff --git a/drivers/media/video_processor/video_dev/am9_capture.h b/drivers/media/video_processor/video_dev/am9_capture.h
 new file mode 100644
-index 0000000..884574d
+index 0000000..b59303d
 --- /dev/null
 +++ b/drivers/media/video_processor/video_dev/am9_capture.h
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,362 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by amlvideo.c. Capture before the provider can recycle vf.
 + * No userspace physical addresses, no mapping of decoder memory.
@@ -13,6 +13,9 @@ index 0000000..884574d
 +#include <linux/capability.h>
 +#include <linux/dma-mapping.h>
 +#include <linux/uaccess.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <linux/dma-resv.h>
 +
 +struct am9_request {
 +	__u32 index, width, height, views;
@@ -22,9 +25,19 @@ index 0000000..884574d
 +#define AM9_ENABLE _IO('A', 0xe1)
 +#define AM9_ENABLE_RL _IO('A', 0xe3)
 +#define AM9_READ _IOW('A', 0xe2, struct am9_request)
++#define AM9_EXPORT _IOWR('A', 0xe4, struct am9_request)
 +#define AM9_BYTES (3840 * 1088 * 3 / 2)
 +
++struct am9_slot {
++	struct dma_buf *buf;
++	struct dma_buf_map map;
++	struct dma_buf_attachment *attachment;
++};
++
 +struct am9_capture {
++	struct dma_heap *heap;
++	struct am9_slot slots[10], *output;
++	unsigned long target;
 +	struct ge2d_context_s *ctx;
 +	struct config_para_ex_s cfg;
 +	int canvas[4];
@@ -46,6 +59,17 @@ index 0000000..884574d
 +	for (i = 0; i < 4; ++i)
 +		if (a->canvas[i] >= 0)
 +			canvas_pool_map_free_canvas(a->canvas[i]);
++	for (i = 0; i < ARRAY_SIZE(a->slots); i++) {
++		struct am9_slot *s = &a->slots[i];
++
++		if (!s->buf)
++			continue;
++		dma_buf_detach(s->buf, s->attachment);
++		dma_buf_vunmap(s->buf, &s->map);
++		dma_buf_put(s->buf);
++	}
++	if (a->heap)
++		dma_heap_put(a->heap);
 +	if (a->cpu)
 +		codec_mm_unmap_phyaddr(a->cpu);
 +	if (a->phys)
@@ -105,7 +129,7 @@ index 0000000..884574d
 +	u32 idx = eye ? vf->canvas1Addr : vf->canvas0Addr;
 +	u32 fmt = GE2D_FORMAT_M24_YUV420;
 +	u32 w = a->width, h = a->height, planes = 3;
-+	unsigned long addr = a->phys;
++	unsigned long addr = a->target;
 +	int i;
 +
 +	if (vf->type & (VIDTYPE_VIU_NV12 | VIDTYPE_VIU_NV21)) {
@@ -168,10 +192,90 @@ index 0000000..884574d
 +	return 0;
 +}
 +
++/* Only export our own cleared, non-secure GE2D destinations. The decoder
++ * surfaces and legacy scratch allocation never leave the driver. */
++static struct am9_slot *am9_target(struct am9_capture *a, size_t size)
++{
++	struct am9_slot *s;
++	struct dma_buf *buf;
++	int i;
++
++	if (!a->heap)
++		return NULL;
++	for (i = 0; i < ARRAY_SIZE(a->slots); i++) {
++		s = &a->slots[i];
++		if (!s->buf)
++			break;
++		/* The open file, mmap and EGL import all retain references.
++		 * Never recycle storage until the driver is the only owner. */
++		if (file_count(s->buf->file) == 1 &&
++		    dma_resv_test_signaled(s->buf->resv, true) &&
++		    s->buf->size == PAGE_ALIGN(size))
++			return s;
++	}
++	if (i == ARRAY_SIZE(a->slots))
++		return NULL;
++	buf = dma_heap_buffer_alloc(a->heap, PAGE_ALIGN(size), O_RDWR | O_CLOEXEC, 0);
++	if (IS_ERR(buf))
++		return NULL;
++	if (dma_buf_vmap(buf, &s->map))
++		goto fail;
++	memset(s->map.vaddr, 0, buf->size);
++	codec_mm_dma_flush(s->map.vaddr, buf->size, DMA_TO_DEVICE);
++	s->attachment = dma_buf_attach(buf, dma_heap_get_dev(a->heap));
++	if (IS_ERR(s->attachment)) {
++		dma_buf_vunmap(buf, &s->map);
++		goto fail;
++	}
++	s->buf = buf;
++	return s;
++fail:
++	dma_buf_put(buf);
++	return NULL;
++}
++
++static int am9_export(struct am9_capture *a, unsigned long arg)
++{
++	struct am9_request r;
++	int fd;
++
++	if (!a || !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (copy_from_user(&r, (void __user *)arg, sizeof(r)))
++		return -EFAULT;
++	if (a->status)
++		return a->status;
++	if (r.index != a->index || r.views != a->views ||
++	    r.width != a->width || r.height < 32 || (r.height & 1) ||
++	    (r.height != a->height && ALIGN(r.height, 16) != a->height))
++		return -ESTALE;
++	if (!a->heap) {
++		a->heap = dma_heap_find("heap-cached-codecmm");
++		if (!a->heap)
++			return -ENODEV;
++	}
++	/* The first request arms subsequent dequeues. READ stays available. */
++	if (!a->output)
++		return -EAGAIN;
++	r.pixels = 0;
++	r.height = a->height;
++	r.width = ALIGN(a->width * a->views, 16);
++	if (copy_to_user((void __user *)arg, &r, sizeof(r)))
++		return -EFAULT;
++	get_dma_buf(a->output->buf);
++	fd = dma_buf_fd(a->output->buf, O_CLOEXEC);
++	if (fd < 0)
++		dma_buf_put(a->output->buf);
++	return fd;
++}
++
 +static int am9_capture_frame(struct am9_capture *a, struct vframe_s *vf)
 +{
++	struct sg_table *sgt = NULL;
++	size_t bytes;
 +	int ret;
 +
++	a->output = NULL;
 +	if (vf->mem_sec || (vf->flag & VFRAME_FLAG_VIDEO_SECURE))
 +		return -EPERM;
 +	if ((vf->type & (VIDTYPE_COMPRESS | VIDTYPE_INTERLACE | VIDTYPE_VIU_422 |
@@ -183,9 +287,27 @@ index 0000000..884574d
 +	if (a->width < 32 || a->width > 3840 / a->views || a->width % 2 ||
 +	    a->height < 32 || a->height > 1088 || a->height % 2)
 +		return -ERANGE;
++	bytes = ALIGN(a->width * a->views, 16) * a->height * 3 / 2;
++	a->target = a->phys;
++	a->output = am9_target(a, bytes);
++	if (a->output) {
++		sgt = dma_buf_map_attachment(a->output->attachment, DMA_FROM_DEVICE);
++		if (IS_ERR_OR_NULL(sgt)) {
++			a->output = NULL;
++		} else if (sgt->orig_nents != 1 || sgt->nents != 1 ||
++			   sg_dma_len(sgt->sgl) < bytes ||
++			   sg_dma_address(sgt->sgl) != sg_phys(sgt->sgl)) {
++			dma_buf_unmap_attachment(a->output->attachment, sgt, DMA_FROM_DEVICE);
++			a->output = NULL;
++		} else {
++			a->target = sg_phys(sgt->sgl);
++		}
++	}
 +	ret = am9_blit(a, vf, 0);
 +	if (!ret && a->views == 2)
 +		ret = am9_blit(a, vf, 1);
++	if (a->output)
++		dma_buf_unmap_attachment(a->output->attachment, sgt, DMA_FROM_DEVICE);
 +	return ret;
 +}
 +
@@ -214,10 +336,10 @@ index 0000000..884574d
 +	stride = ALIGN(a->width * a->views, 16);
 +	visible = r.width * r.views;
 +	bytes = stride * a->height * 3 / 2;
-+	codec_mm_dma_flush(a->cpu, bytes, DMA_FROM_DEVICE);
++	src = a->output ? a->output->map.vaddr : a->cpu;
++	codec_mm_dma_flush(src, bytes, DMA_FROM_DEVICE);
 +	a->status = -EAGAIN;
 +	dst = u64_to_user_ptr(r.pixels);
-+	src = a->cpu;
 +	if (visible == stride && r.height == a->height)
 +		return copy_to_user(dst, src, bytes) ? -EFAULT : 0;
 +
@@ -245,7 +367,7 @@ index 0000000..884574d
 +	return 0;
 +}
 diff --git a/drivers/media/video_processor/video_dev/amlvideo.c b/drivers/media/video_processor/video_dev/amlvideo.c
-index 6540278..e5363dc 100644
+index 6540278..e7c8367 100644
 --- a/drivers/media/video_processor/video_dev/amlvideo.c
 +++ b/drivers/media/video_processor/video_dev/amlvideo.c
 @@ -40,6 +40,7 @@
@@ -286,24 +408,28 @@ index 6540278..e5363dc 100644
  	file->private_data = fh;
  	fh->dev = dev;
 
-@@ -812,6 +822,16 @@ static long amlvideo_ioctl(struct file *file, unsigned int cmd, unsigned long ar
+@@ -812,6 +822,20 @@ static long amlvideo_ioctl(struct file *file, unsigned int cmd, unsigned long ar
    struct vivi_dev *dev = fh->dev;
 
    switch (cmd) {
 +    case AM9_ENABLE_RL:
 +    case AM9_ENABLE:
++    case AM9_EXPORT:
 +    case AM9_READ: {
 +      int ret;
 +
 +      mutex_lock(&fh->am9_lock);
-+      ret = cmd == AM9_READ ? am9_read(fh->am9, arg) : am9_enable(fh, cmd == AM9_ENABLE_RL);
++      if (cmd == AM9_EXPORT)
++        ret = am9_export(fh->am9, arg);
++      else
++        ret = cmd == AM9_READ ? am9_read(fh->am9, arg) : am9_enable(fh, cmd == AM9_ENABLE_RL);
 +      mutex_unlock(&fh->am9_lock);
 +      return ret;
 +    }
      case AMLVIDEO_IOC_GET_VFQ:
        return put_user(vfq_level(&dev->q_omx), (int __user *)arg);
 
-@@ -827,6 +847,7 @@ static int amlvideo_close(struct file *file)
+@@ -827,6 +851,7 @@ static int amlvideo_close(struct file *file)
 
  	videobuf_stop(&fh->vb_vidq);
  	videobuf_mmap_free(&fh->vb_vidq);

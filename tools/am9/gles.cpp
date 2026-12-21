@@ -3,6 +3,7 @@
 #include "AM9GLES.h"
 #include <iostream>
 #include <cstdio>
+#include <cerrno>
 #include <cassert>
 static int pattern(int x,int y,int step,int speed,int mode)
 {
@@ -38,6 +39,41 @@ assert(GPU::NextLevel(4,59.94,59.94,5.043,220,44)==1);
 assert(GPU::NextLevel(4,59.94,59.94,2.1,92,19)==1);
 assert(GPU::NextLevel(4,59.94,59.94,2.1,19,19)==4);
 assert(GPU::NextLevel(4,59.94,23.976,5.087,227,46)==4);
+// Reject a valid-sized allocation at EGL, without touching live textures.
+{
+ Import importer;
+ importer.checked=true;
+ importer.create=[](EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*)->EGLImageKHR{
+   return EGL_NO_IMAGE_KHR;
+ };
+ FILE* tmp=std::tmpfile();
+ assert(tmp && !ftruncate(fileno(tmp),128*64*3/2));
+ int offsets[]={0,8192,10240},pitches[]={128,64,64};
+ Tex planes[3]{};
+ for(int i=0;i<3;i++)planes[i].Init(i?64:128,i?32:64,GL_R8);
+ GLuint original=planes[0].id;
+ assert(!importer.Bind(0,fileno(tmp),offsets,pitches,planes));
+ assert(importer.disabled && planes[0].id==original && importer.live[0]<0);
+ // Mock only the EGL functions. Use real GLES textures and sync objects
+ // to verify that eviction retains the duplicate until its fence signals.
+ importer.disabled=false;
+ importer.create=[](EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*)->EGLImageKHR{
+   return reinterpret_cast<EGLImageKHR>(uintptr_t(1));
+ };
+ importer.target=[](GLenum target,void*){glTexStorage2D(target,1,GL_R8,16,16);};
+ importer.destroy=[](EGLDisplay,EGLImageKHR)->EGLBoolean{return EGL_TRUE;};
+ assert(importer.Bind(0,fileno(tmp),offsets,pitches,planes));
+ int retained=importer.live[0];
+ assert(retained>=0 && retained!=fileno(tmp));
+ importer.Retire(0);
+ assert(fcntl(retained,F_GETFD)>=0);
+ glFinish();
+ importer.Collect(false);
+ assert(fcntl(retained,F_GETFD)<0 && errno==EBADF);
+ importer.Clear();
+ for(auto& plane:planes)plane.Clear();
+ fclose(tmp);
+}
 GPU gpu;
 std::vector<FlowHalf> packed;
 auto pack=[&](const std::vector<float>& f){
@@ -76,6 +112,14 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
      frames[i].plane[p]=v.data();
    }
  }
+ // A rejected import must preserve the upload and CPU sync path.
+ int access[2]{};
+ if(level==1){
+   frames[0].fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
+   assert(frames[0].fd>=0);
+   frames[0].buffer=access;
+   frames[0].sync=[](void* data,bool start){++static_cast<int*>(data)[start?0:1];};
+ }
  for(int i=0;i<2;i++)for(float t:{0.f,.4f,.8f,.2f,.6f}){
    GLuint ids[3]{};
    // Kodi may leave a pending GL_INVALID_VALUE and non-default unpack state.
@@ -104,6 +148,9 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
    }
  }
  if(level==1){
+   assert(gpu.dma.disabled && gpu.dma.copied && !gpu.dma.imported);
+   assert(access[0] && access[0]==access[1]);
+   close(frames[0].fd);frames[0].fd=-1;
    GLuint ids[3]{};
    std::vector<float> fields(eyes*128*64*8);
    gpu.adlaData=pack(fields);

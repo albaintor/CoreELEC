@@ -66,6 +66,43 @@ static void stretchblt_noalpha(struct ge2d_context_s *ctx,int sx,int sy,int sw,i
  int value=c->src_planes[0].addr+(c->dst_para.format&127);
  for(int j=0;j<h;++j) memset((u8*)c->dst_planes[0].addr+j*stride+x,value,w);
 }
+#include <fcntl.h>
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof(*(x)))
+#define IS_ERR(p) (!(p))
+struct dma_heap { int dummy; };
+struct dma_buf { int refs; size_t size; void* data; };
+struct dma_buf_map { void* vaddr; };
+struct sg_table { int nents,orig_nents; struct dma_buf *sgl; };
+struct dma_buf_attachment { struct sg_table sg; };
+static struct dma_heap heap;
+static int segments=1;
+static bool busy=false;
+static struct dma_buf* allocbuf(size_t n){
+ struct dma_buf* b=calloc(1,sizeof(*b));
+ b->size=n;b->refs=1;b->data=malloc(n);return b;
+}
+static void dma_buf_put(struct dma_buf* b){if(!--b->refs){free(b->data);free(b);}}
+static struct dma_buf_attachment* attachbuf(struct dma_buf* b){
+ struct dma_buf_attachment* a=calloc(1,sizeof(*a));
+ a->sg=(struct sg_table){segments,segments,b};
+ return a;
+}
+#define dma_heap_find(n) (&heap)
+#define dma_heap_put(h) ((void)0)
+#define dma_heap_buffer_alloc(h,n,f,x) allocbuf(n)
+#define dma_buf_vmap(b,m) (((m)->vaddr=(b)->data),0)
+#define dma_buf_vunmap(b,m) ((void)0)
+#define dma_buf_attach(b,d) attachbuf(b)
+#define dma_buf_detach(b,a) free(a)
+#define dma_buf_map_attachment(a,d) (&(a)->sg)
+#define dma_buf_unmap_attachment(a,t,d) ((void)0)
+#define sg_dma_len(p) ((p)->size)
+#define sg_phys(p) ((unsigned long)(p)->data)
+#define sg_dma_address(p) sg_phys(p)
+#define file_count(f) (s->buf->refs)
+#define dma_resv_test_signaled(r,a) (!busy)
+#define get_dma_buf(b) (++(b)->refs)
+#define dma_buf_fd(b,f) 42
 #include "am9_capture.h"
 int main(void)
 {
@@ -109,6 +146,30 @@ int main(void)
    }
    assert(pos==vw*vh*3*views/2);
    if(pos<AM9_BYTES)assert(dst[pos]==0xaa);
+   a->status=am9_capture_frame(a,&v);
+   struct am9_request req={0,vw,vh,views,0};
+   assert(am9_export(a,(unsigned long)&req)==(vw==w?-EAGAIN:-ESTALE));
+   if(vw==w){
+     a->status=am9_capture_frame(a,&v);
+     assert(!a->status && a->output);
+     struct dma_buf* first=a->output->buf;
+     assert(am9_export(a,(unsigned long)&req)==42);
+     assert(req.height==(u32)h && req.width==(u32)ALIGN(w*views,16));
+     assert(*(u8*)first->data==11+10*(swap && views==2));
+     a->status=am9_capture_frame(a,&v);
+     assert(a->output && a->output->buf!=first);
+     dma_buf_put(first);
+     a->status=am9_capture_frame(a,&v);
+     assert(a->output && a->output->buf==first);
+     assert(!am9_read(a,(unsigned long)&r));
+     busy=true;
+     segments=2;
+     a->status=am9_capture_frame(a,&v);
+     assert(!a->status && !a->output);
+     assert(!am9_read(a,(unsigned long)&r));
+     busy=false;
+     segments=1;
+   }
    am9_free(a);fh.am9=NULL;assert(!allocated);
    printf("%dx%d -> %dx%d views=%d swap=%d OK\n",w,h,vw,vh,views,swap);
  }

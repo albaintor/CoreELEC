@@ -20,7 +20,23 @@ Le noyau intègre common_drivers au dépaquetage. Les sources edge264-mvc et les
 
 ## Décodage expérimental Amlogic
 
-Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi tente le VPU pour les sources éligibles de largeur et hauteur paires. Le pilote amlvideo convertit les surfaces avec GE2D pendant le retrait de l’image sur /dev/video10. Les deux vues MVC sont réunies côte à côte avant la restitution de la surface au décodeur. Le chemin conserve une copie du tampon YUV vers Kodi et le transfert des textures GLES. Les images protégées, entrelacées ou encore compressées sont refusées.
+Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi tente le VPU pour les sources éligibles de largeur et hauteur paires. Le pilote amlvideo convertit les surfaces avec GE2D pendant le retrait de l’image sur /dev/video10. Les deux vues MVC sont réunies côte à côte avant la restitution de la surface au décodeur. Par défaut, le chemin conserve une copie du tampon YUV vers Kodi et le transfert des textures GLES. Les images protégées, entrelacées ou encore compressées sont refusées.
+
+### Essai DMA-BUF sur Amlogic-no
+
+Cette option expérimentale demande la reconstruction de common_drivers, linux et kodi comme indiqué plus haut. Elle est désactivée par défaut. Activer le pilote ADLA comme d’habitude. Arrêter la lecture avant chaque changement de mode puis relancer le même extrait, idéalement 45 secondes de 1080p en Ultimate HD avec Adaptive quality.
+
+| Mode | Commande SSH avant ouverture du film |
+|---|---|
+| Référence | `rm -f /storage/.config/am9-dmabuf /storage/.config/am9-dmabuf-no-egl` |
+| Capture DMA-BUF et transfert GLES classique | `touch /storage/.config/am9-dmabuf /storage/.config/am9-dmabuf-no-egl` |
+| Capture DMA-BUF et import EGL | `rm -f /storage/.config/am9-dmabuf-no-egl && touch /storage/.config/am9-dmabuf` |
+
+La première image conserve la copie habituelle. Le pilote crée ensuite à la demande jusqu’à dix destinations contiguës sur heap-cached-codecmm. Il conserve le tampon de secours pour les images incompatibles et lorsque toutes les destinations sont occupées. Il ne partage ni les surfaces du décodeur ni les contenus protégés. La fermeture du lecteur libère les références du pilote. Le rendu conserve les descripteurs des textures jusqu’au signal de fin de lecture du GPU.
+
+`AM9 VPU DMA-BUF active` compte les images partagées avec Kodi. Comparer ce nombre au compteur GE2D. La ligne `AM9 GLES DMA-BUF` compte les importations de ces images dans les trois textures R8 et les transferts classiques de ces mêmes images. Vérifier que `imported` augmente et que `uploaded=0`. Un refus EGL entraîne un repli automatique. Si l’image est incorrecte malgré un import réussi, utiliser le mode sans EGL ou revenir au mode de référence. Les fichiers témoins persistent après redémarrage.
+
+La suppression des copies explicites concerne GE2D → Kodi → textures GLES. Le VPU, la conversion GE2D, les lectures CPU pour ADLA et les sorties interpolées restent nécessaires. Le pilote graphique peut encore effectuer des copies internes. Comparer les moyennes de capture, la cadence et les pertes à réglages identiques.
 
 En lecture, vérifier le journal avec la commande suivante.
 
@@ -109,9 +125,9 @@ Ultimate HD est expérimental. Commencer en 2D à 23,976 i/s. Avec Adaptive qual
 
 À 23,976 i/s, le budget moyen pour les calculs ADLA est de 41,7 ms par paire, soit 20,85 ms par œil en stéréo avec le traitement séquentiel actuel. Vérifier aussi `submitted/s`, `skipped` et `fallbackFast` sur une scène de 30 secondes.
 
-Avec **Adaptive quality** actif, les modes ADLA 2, 3 et 4 passent par `trajectory=compact-v4`. Commencer par le mode 2 (192 × 96 Exact) pour les mouvements rapides. Le GPU vérifie les déplacements sur trois points par candidat à la résolution du modèle. En mode 4 cette passe remplace aussi la grille 480 × 270. Si le débit reste insuffisant, `projection=true` conserve le recentrage des vecteurs et la visibilité sans recherche locale pour le reste de la lecture. Désactiver Adaptive quality et rouvrir le film pour retrouver la recherche complète.
+Avec **Adaptive quality** actif, les modes ADLA 2, 3 et 4 passent par `trajectory=compact-v4`. Commencer par le mode 2 (192 × 96 Exact) pour les mouvements rapides. En mode compact avec projection=false, le GPU vérifie les déplacements sur trois points par candidat à la résolution du modèle. En mode 4 cette passe remplace aussi la grille 480 × 270. Les modes 2 et 4 démarrent directement avec `projection=true` lorsque Adaptive quality est actif. Le mode 3 peut y passer après une perte de cadence. Ce réglage conserve le recentrage des vecteurs et la visibilité sans recherche locale pour le reste de la lecture. Désactiver Adaptive quality et rouvrir le film pour retrouver la recherche complète.
 
-Le thread ADLA partage les entrées déjà converties entre paires consécutives, avec au plus deux paires en attente. Il prépare une texture RGBA16F de huit octets par position et par œil (déplacement relatif, visibilité et canal réservé). Les plans YUV de la capture GE2D restent en mémoire utilisateur.
+Le thread ADLA partage les entrées déjà converties entre paires consécutives, avec au plus deux paires en attente. Il prépare une texture RGBA16F de huit octets par position et par œil (déplacement relatif, visibilité et canal réservé). La capture peut utiliser le partage DMA-BUF décrit plus haut.
 
 La ligne `AM9 GLES profile` donne les moyennes par opération pour la soumission CPU et, si EXT_disjoint_timer_query est disponible, un échantillonnage GPU asynchrone. Les trois valeurs correspondent au transfert des plans source en cas de défaut de cache, au transfert et traitement du mouvement puis à la reconstruction YUV. Une valeur GPU sans échantillon valide est indisponible. Les opérations ne sont pas toutes exécutées à chaque image. Ces durées excluent la composition finale de Kodi et ne se somment pas pour obtenir le temps de présentation.
 
