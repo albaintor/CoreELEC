@@ -173,6 +173,63 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
 }
+// Replay the measured per-phase mean vectors on a known translation.
+// The source texture and constant fields are synthetic, not captured video.
+for(int aw:{128,192})for(bool still:{false,true}){
+ const int w=1920,h=1080;
+ const int shift=still?0:(aw==128?135:90);
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ auto pixel=[](int x,int y){
+   x+=1024;
+   return 36+((x/27+y/23)%2)*114+(x*3+y*5)%58;
+ };
+ for(int i=0;i<2;++i){
+   frames[i].serial=501+i;
+   for(int p=0;p<3;++p){
+     int s=p?2:1;
+     data[i][p].assign(w*h/s/s,128);
+     frames[i].plane[p]=data[i][p].data();frames[i].stride[p]=w/s;
+   }
+   for(int y=0;y<h;y++)for(int x=0;x<w;x++)data[i][0][w*y+x]=pixel(x-i*shift,y);
+ }
+ gpu.adlaWidth=aw;
+ gpu.adlaExact=true;
+ std::vector<float> f(aw*aw*4,.5f);
+ for(float t:{.2f,.5f,.8f}){
+   float a=t<.5f?-2.09f:t>.5f?-5.98f:-4.24f;
+   float b=t<.5f?6.13f:t>.5f?2.05f:3.68f;
+   if(aw==192){
+     a=t<.5f?-2.06f:t>.5f?-6.09f:-4.48f;
+     b=t<.5f?6.15f:t>.5f?1.84f:3.78f;
+   }
+   if(still){a+=8*t;b-=8*(1-t);}
+   for(int y=0;y<aw/2;y++)for(int x=0;x<aw;x++){
+     float* v=&f[(2*aw*y+x)*4];
+     v[0]=a;v[1]=0;v[2]=b;v[3]=0;
+   }
+   gpu.adlaData=f.data();
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,1,1,t,argv[1],ids));
+   assert(gpu.externalExact);
+   glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+   std::vector<uint8_t> pix(w*h*4);
+   glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pix.data());
+   assert(glGetError()==GL_NO_ERROR);
+   double error=0;
+   int n=0;
+   float d=t*shift;
+   int k=int(d);
+   for(int y=32;y<h-32;y+=2)for(int x=180;x<w-180;x+=2){
+     float expected=pixel(x-k,y)*(1-(d-k))+pixel(x-k-1,y)*(d-k);
+     error+=double(std::abs(pix[(y*w+x)*4]-expected));n++;
+   }
+   std::cout<<"exact replay "<<aw<<" shift="<<shift<<" t="<<t<<" MAE="<<error/n<<std::endl;
+   assert(error/n < (still ? 0.5 : 4.0));
+ }
+ gpu.adlaData=nullptr;gpu.adlaExact=false;gpu.adlaWidth=128;
+ gpu.Clear();
+}
 // Feed known midpoint vectors with a common bias and a scale error. The
 // lower half moves vertically in the opposite direction to the upper half.
 for(int h:{360,1080})for(int speed:{0,1,2}){
