@@ -60,7 +60,7 @@ assert(GPU::NextLevel(4,59.94,23.976,5.087,227,46)==4);
  importer.create=[](EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*)->EGLImageKHR{
    return reinterpret_cast<EGLImageKHR>(uintptr_t(1));
  };
- importer.target=[](GLenum target,void*){glTexStorage2D(target,1,GL_R8,16,16);};
+ importer.target=[](GLenum target,void*){glTexImage2D(target,0,GL_R8,16,16,0,GL_RED,GL_UNSIGNED_BYTE,nullptr);};
  importer.destroy=[](EGLDisplay,EGLImageKHR)->EGLBoolean{return EGL_TRUE;};
  assert(importer.Bind(0,fileno(tmp),offsets,pitches,planes));
  int retained=importer.live[0];
@@ -70,6 +70,19 @@ assert(GPU::NextLevel(4,59.94,23.976,5.087,227,46)==4);
  glFinish();
  importer.Collect(false);
  assert(fcntl(retained,F_GETFD)<0 && errno==EBADF);
+ GLuint first=planes[0].id;
+ for(int k=0;k<12;k++){
+   assert(importer.Bind(0,fileno(tmp),offsets,pitches,planes,true));
+   assert(planes[0].id==first && importer.reused==unsigned(k+1));
+   importer.Retire(0);
+ }
+ importer.target=[](GLenum target,void*){
+   static int calls=0;
+   if(++calls==2)glBindTexture(GL_TEXTURE_2D+1,0);
+   else glTexImage2D(target,0,GL_R8,16,16,0,GL_RED,GL_UNSIGNED_BYTE,nullptr);
+ };
+ assert(importer.Bind(0,fileno(tmp),offsets,pitches,planes,true));
+ assert(importer.reuseFailed && !importer.disabled && planes[0].id!=first);
  importer.Clear();
  for(auto& plane:planes)plane.Clear();
  fclose(tmp);
@@ -97,7 +110,8 @@ assert(!gpu.Reduce());
 gpu.neuralMode=1;
 GLuint fbo;glGenFramebuffers(1,&fbo);
 glBindFramebuffer(GL_FRAMEBUFFER,fbo);
-for(int eyes:{1,2})for(int level=1;level<=4;level++){
+const int maxLevel=std::strcmp(argv[1],"--no-model")==0?3:4;
+for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
  const int w=128*eyes,h=64;
  GPU::Frame frames[3];
  std::vector<uint8_t> data[3][3];
@@ -180,6 +194,33 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
      assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.6f,argv[1],ids));
      assert(gpu.times.samples[2].n);
    }
+   gpu.temporal=true;
+   auto motion=[&](float dx){
+     for(int eye=0;eye<eyes;eye++)for(int y=0;y<128;y++)for(int x=0;x<256;x++){
+       auto v=&fields[((eye*128+y)*512+x)*4];
+       v[2]=(eye?-dx:dx)*2.f;
+       v[256*4]=.5f;
+     }
+     gpu.adlaData=pack(fields);
+   };
+   motion(8.f);
+   assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
+   assert(!gpu.historyPairs);
+   motion(8.5f);
+   assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.6f,argv[1],ids));
+   assert(gpu.historyPairs==1);
+   for(int eye=0;eye<eyes;eye++){
+     assert(gpu.historyEnd[eye]==frames[2].serial);
+     assert(gpu.coarse[eye].id!=gpu.trajectory[eye].id);
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,gpu.trajectory[eye].id,0);
+     float sample[4]{};
+     glReadPixels(48,64,1,1,GL_RGBA,GL_FLOAT,sample);
+     assert(glGetError()==GL_NO_ERROR);
+     assert(std::abs(sample[0]-(eye?-8.375f:8.375f))<.02f);
+   }
+   assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
+   assert(gpu.historyPairs==1);
+   gpu.temporal=false;
    gpu.lean=gpu.projectionOnly=false;
    // Distinct masks on the same pair must update both eyes at each phase.
    for(int aw:{128,192}){
@@ -246,6 +287,47 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  }
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
+}
+// A mixed vector on a large displacement should recover its neighbour.
+// At the left border only B has a valid sample, despite A's strong mask.
+{
+ constexpr int w=256,h=128;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ for(int i=0;i<2;i++){
+   frames[i].serial=901+i;
+   for(int p=0;p<3;p++){
+     int scale=p?2:1;
+     data[i][p].assign(w*h/scale/scale,i?180:40);
+     frames[i].plane[p]=data[i][p].data();
+     frames[i].stride[p]=w/scale;
+   }
+   for(int y=0;y<h;y++)for(int x=32;x<w;x++)
+     data[i][0][y*w+x]=x>=128+16*i?220:40;
+ }
+ gpu.temporal=gpu.lean=gpu.projectionOnly=true;
+ gpu.adlaWidth=w;
+ std::vector<float> raw(w*w*4);
+ for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+   auto v=&raw[4*(2*y*w+x)];
+   v[2]=x==134?8.f:16.f;
+   v[w*4]=x<32?.95f:.5f;
+ }
+ gpu.adlaData=pack(raw);
+ GLuint ids[3]{};
+ assert(gpu.Render(frames[0],frames[1],w,h,1,1,.5f,argv[1],ids));
+ glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,gpu.trajectory[0].id,0);
+ float flow[4]{};
+ glReadPixels(134,64,1,1,GL_RGBA,GL_FLOAT,flow);
+ assert(std::abs(flow[0]-16.f)<.01f);
+ for(int p=0;p<3;p++){
+   glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);
+   uint8_t sample[4]{};
+   glReadPixels(1,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,sample);
+   assert(glGetError()==GL_NO_ERROR && sample[0]==180);
+ }
+ gpu.temporal=gpu.lean=gpu.projectionOnly=false;
+ gpu.adlaData=nullptr;gpu.Clear();
 }
 // A moving foreground crosses a static background. Model the soft visibility
 // at a disocclusion with a partially confident mask, in both directions.

@@ -36,6 +36,10 @@ La première image conserve la copie habituelle. Le pilote crée ensuite à la d
 
 `AM9 VPU DMA-BUF active` compte les images partagées avec Kodi. Comparer ce nombre au compteur GE2D. La ligne `AM9 GLES DMA-BUF` compte les importations de ces images dans les trois textures R8 et les transferts classiques de ces mêmes images. Vérifier que `imported` augmente et que `uploaded=0`. Un refus EGL entraîne un repli automatique. Si l’image est incorrecte malgré un import réussi, utiliser le mode sans EGL ou revenir au mode de référence. Les fichiers témoins persistent après redémarrage.
 
+Après les premières importations, `reused` compte les images pour lesquelles les trois noms de textures ont été réutilisés. Les EGLImage sont toujours créées pour chaque nouvelle surface. Si le pilote refuse la réaffectation, `retry=true` indique le retour aux textures neuves pour le reste de la session de rendu.
+
+Pour tester les contours et la stabilité temporelle, sélectionner Ultimate HD (ADLA 256 × 128) avec adaptation activée et créer `touch /storage/.config/am9-hd-temporal` en SSH avant de rouvrir le film. Comparer le même passage sans le fichier (`rm -f /storage/.config/am9-hd-temporal`). Le compteur cumulatif `historyPairs` indique les paires consécutives éligibles, même si les contrôles locaux rejettent le lissage. Les deux yeux ont des historiques séparés. En MVC, vérifier `views=2`, la cadence, les replis Fast et la séparation des vues avant de conclure sur la qualité.
+
 La suppression des copies explicites concerne GE2D → Kodi → textures GLES. Le VPU, la conversion GE2D, les lectures CPU pour ADLA et les sorties interpolées restent nécessaires. Le pilote graphique peut encore effectuer des copies internes. Comparer les moyennes de capture, la cadence et les pertes à réglages identiques.
 
 En lecture, vérifier le journal avec la commande suivante.
@@ -85,6 +89,8 @@ Ce test vérifie les cadences, la remise à zéro et le décodage de deux vues. 
 c++ -std=c++20 -O2 -I"$V/../../VideoRenderers" tools/am9/gles.cpp -lGLESv2 -lEGL -o /tmp/am9-gles
 EGL_PLATFORM=surfaceless /tmp/am9-gles "$R/models/rife-v4.6/flownet.bin"
 ```
+
+Remplacer le chemin des poids par `--no-model` pour tester les champs ADLA synthétiques et les profils 1 à 3 sans le réseau RIFE GLES.
 
 La mire contrôle les plans YUV, la séparation des deux yeux, le réaffichage et les erreurs sur des objets mobiles et des panoramiques horizontaux, verticaux et en sens opposés de 5 à 30 pixels par intervalle. Les profils 1 à 3 sont évalués sur 24 scénarios chacun. MAE mesure l’erreur absolue moyenne de luminance sur 255. Le compteur large errors additionne les écarts supérieurs à 60 sur quatre instants intermédiaires. Elle ne mesure pas le débit réel de la box.
 
