@@ -173,6 +173,55 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
 }
+// A moving foreground crosses a static background. Model the soft visibility
+// at a disocclusion with a partially confident mask, in both directions.
+for(int direction:{-1,1}){
+ const int w=256,h=128,aw=128;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ for(int i=0;i<2;++i){
+   frames[i].serial=601+i;
+   for(int p=0;p<3;++p){
+     int s=p?2:1;
+     data[i][p].assign(w*h/s/s,p?128:40);
+     frames[i].plane[p]=data[i][p].data();frames[i].stride[p]=w/s;
+     int start=(64+64*(direction>0?i:1-i))/s;
+     for(int y=0;y<h/s;y++)
+       std::fill_n(&data[i][p][w/s*y+start],64/s,p?192:200);
+   }
+ }
+ gpu.adlaWidth=aw;gpu.adlaExact=true;
+ std::vector<float> f(aw*aw*4,0.f);
+ for(float t:{.2f,.4f,.6f,.8f}){
+   float left=64+64*(direction>0?t:1-t);
+   for(int y=0;y<aw/2;y++)for(int x=0;x<aw;x++){
+     float u=2*x+1;
+     float* v=&f[(2*aw*y+x)*4];
+     bool fg=u>=left && u<left+64;
+     v[0]=fg?-32*direction*t:0;v[2]=fg?32*direction*(1-t):0;
+     v[aw*4]=fg?.5f:((u<128)==(direction>0)?.30f:.70f);
+   }
+   gpu.adlaData=f.data();
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,1,1,t,argv[1],ids));
+   for(int p=0;p<3;p++){
+     int s=p?2:1;
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);
+     std::vector<uint8_t> pix(w/s*4);
+     glReadPixels(0,32/s,w/s,1,GL_RGBA,GL_UNSIGNED_BYTE,pix.data());
+     assert(glGetError()==GL_NO_ERROR);
+     int err=0,n=0;
+     for(int x=64/s;x<192/s;x++){
+       float u=(x+.5f)*s;
+       if(u>=left && u<left+64)continue;
+       err+=std::abs(int(pix[4*x])-(p?128:40));++n;
+     }
+     std::cout<<"occlusion "<<direction<<" phase="<<t<<" plane="<<p<<" MAE="<<double(err)/n<<std::endl;
+     assert(n>0 && double(err)/n<(p?5.0:10.0));
+   }
+ }
+ gpu.adlaData=nullptr;gpu.adlaExact=false;gpu.Clear();
+}
 // Replay the measured per-phase mean vectors on a known translation.
 // The source texture and constant fields are synthetic, not captured video.
 for(int aw:{128,192})for(bool still:{false,true}){

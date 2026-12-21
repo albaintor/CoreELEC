@@ -1506,10 +1506,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..ece5946
+index 0000000..36f4a9c
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,690 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1890,7 +1890,17 @@ index 0000000..ece5946
 + vec2 ua=clamp(uv+da,low,high),ub=clamp(uv+db,low,high);
 + float x=texture(a,ua).r;
 + float y=texture(b,ub).r;
-+ if(chroma==1)other=vec4(mix(texture(av,ua).r,texture(bv,ub).r,blend));
++ // Visibility is soft on the coarse flow grid. Where the warped
++ // sources disagree, suppress the hidden surface without changing
++ // the trajectory. Both chroma channels share the same decision.
++ vec2 prev=vec2(x),next=vec2(y);
++ if(chroma==1){prev.y=texture(av,ua).r;next.y=texture(bv,ub).r;}
++ if(neural>=3){
++   vec2 delta=abs(prev-next);
++   float conflict=smoothstep(.04,.22,max(delta.x,delta.y));
++   blend=mix(blend,smoothstep(.25,.75,blend),conflict);
++ }
++ if(chroma==1)other=vec4(mix(prev.y,next.y,blend));
 +
 + color=vec4(mix(x,y,blend));
 +})",error))return false;
@@ -1943,18 +1953,17 @@ index 0000000..ece5946
 +     result=vec4(0.,0.,mask,1.);return;
 +   }
 +   float best=cost(seed);
-+   if(best>.005 && mask>.025 && mask<.975){
++   if(best>.005 && mask>.10 && mask<.90){
 +     vec2 center=round(seed);
 +     float rounded=cost(center)+.001*length(center-seed);
 +     if(rounded<best){best=rounded;v=center;}
 +     const vec2 axes[4]=vec2[4](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1));
-+     for(int radius=4;radius>0;radius/=2){
++     for(int radius=4;radius>0 && best>.005;radius/=2){
 +       for(int k=0;k<4;k++){
 +         vec2 trial=center+axes[k]*float(radius);
 +         float e=cost(trial)+.001*length(trial-seed);
 +         if(e<best){best=e;v=trial;}
 +       }
-+       if(best<.005)break;
 +       center=round(v);
 +     }
 +   }
@@ -2420,7 +2429,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..5a33d23 100644
+index 92b060b..2d865a6 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,9 @@
@@ -2546,7 +2555,7 @@ index 92b060b..5a33d23 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={}",meta.views,aw,g.externalExact,g.externalExact?"anchored-v2":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.externalExact?"anchored-v2":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;

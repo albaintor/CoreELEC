@@ -106,6 +106,8 @@ Choisir Ultimate puis AM9 RIFE - Motion analysis. Relancer la vidéo après chaq
 
 En Exact, le thread ADLA calcule les deux vecteurs et le masque de visibilité à chaque instant demandé par le décodeur. Le Mali recentre les deux déplacements selon la phase, conserve le masque et vérifie la trajectoire sur la luminance source avant de reconstruire les plans YUV. La trace `trajectory=anchored-v2` identifie cette correction. `am9-rife-test` mesure la sortie brute du NPU avant correction. Chaque résultat est publié dès que les deux yeux sont prêts en stéréo. Les images originales et les changements de plan ne demandent aucune inférence. Midpoint conserve la correction de trajectoire par la luminance source. L’option GPU compute concerne uniquement le chemin GLES sans ADLA.
 
+En Exact et Midpoint sur ADLA, `visibility=v3` indique que le GPU renforce le choix de la surface visible lorsque les deux échantillons compensés divergent. Un masque à égalité reste neutre. Ce traitement utilise les lectures YUV déjà effectuées.
+
 `AM9 RIFE ADLA completed` compte les champs calculés, avec la taille, le mode et le temps moyen pour toutes les vues. `interpolated` et `fallbackFast` distinguent les interpolations soumises avec le champ ADLA de celles reconstruites par Fast quand le résultat manque. En Exact, le choix est fait à chaque phase. Le niveau GLES 1 indique que Fast reste disponible. Contrôler aussi les images sautées et les intervalles supérieurs à 25 ms.
 
 Pour forcer l’ancien chemin Ultimate GLES, créer `/storage/.config/am9-disable-adla` et rouvrir le film. Supprimer ce fichier pour réactiver ADLA. Sans pilote, Ultimate reprend les réglages GLES. Les autres profils conservent leur chemin habituel.
