@@ -11,9 +11,11 @@
 #include <nn_sdk.h>
 
 namespace {
-constexpr int W=128,H=64,N=W*H;
+
 struct Network
 {
+  const int W,H,N;
+  explicit Network(int w):W(w),H(w/2),N(W*H){}
   // This SDK binary has no SONAME. Resolve it by its installed path.
   void* sdk=dlopen("/usr/lib/libnnsdk.so",RTLD_NOW|RTLD_LOCAL);
   template<class F> F symbol(const char* name)
@@ -47,8 +49,9 @@ void sample(const float* a,int w,int h,float x,float y,float* out)
               +y*((1-x)*a[(b*w+i)*C+c]+x*a[(b*w+r)*C+c]);
 }
 
-int run(Network& net,const float* a,const float* b,float* result)
+int run(Network& net,const float* a,const float* b,float* result,float phase)
 {
+  const int W=net.W,H=net.H;
   std::fill(net.state.begin(),net.state.end(),0.f);
   for(int stage=0;stage<4;stage++)
   {
@@ -72,7 +75,7 @@ int run(Network& net,const float* a,const float* b,float* result)
           for(int c=0;c<4;c++)v[8+c]+=f[c]/(s*count);
         }
       }
-      v[6]=.5f;
+      v[6]=phase;
     }
     nn_input in{};
     in.typeSize=sizeof(in);
@@ -116,13 +119,14 @@ int run(Network& net,const float* a,const float* b,float* result)
 }
 }
 
-extern "C" void* am9_create(const char* root)
+extern "C" void* am9_create_v2(const char* root,int width)
 {
-  auto net=std::make_unique<Network>();
+  if(width!=128 && width!=192)return nullptr;
+  auto net=std::make_unique<Network>(width);
   if(!net->create || !net->destroy || !net->set || !net->get)return nullptr;
   for(int i=0;i<4;i++)
   {
-    net->paths[i]=std::string(root)+"/if"+std::to_string(i)+".adla";
+    net->paths[i]=std::string(root)+(width==192?"/hd/if":"/if")+std::to_string(i)+".adla";
     aml_config cfg{};
     cfg.typeSize=sizeof(cfg);
     cfg.nbgType=NN_ADLA_FILE;
@@ -134,7 +138,8 @@ extern "C" void* am9_create(const char* root)
   return net.release();
 }
 extern "C" void am9_destroy(void* p){delete static_cast<Network*>(p);}
-extern "C" int am9_infer(void* p,const float* rgb,float* result)
+extern "C" int am9_infer_at(void* p,const float* rgb,float* result,float phase)
 {
-  return run(*static_cast<Network*>(p),rgb,rgb+N*3,result);
+  auto& net=*static_cast<Network*>(p);
+  return run(net,rgb,rgb+net.N*3,result,phase);
 }

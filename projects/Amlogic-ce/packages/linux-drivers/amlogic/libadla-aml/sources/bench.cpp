@@ -5,16 +5,16 @@
 #include <cstdio>
 #include <vector>
 
-extern "C" void* am9_create(const char*);
+extern "C" void* am9_create_v2(const char*,int);
 extern "C" void am9_destroy(void*);
-extern "C" int am9_infer(void*,const float*,float*);
+extern "C" int am9_infer_at(void*,const float*,float*,float);
 
-int main()
+int test(int w,float phase)
 {
   using Clock=std::chrono::steady_clock;
-  constexpr int w=128,h=64;
+  const int h=w/2;
   std::vector<float> pixels(6*w*h),flow(8*w*h);
-  void* ctx=am9_create("/usr/share/am9/rife");
+  void* ctx=am9_create_v2("/usr/share/am9/rife",w);
   if(!ctx){std::puts("AM9 RIFE ADLA model load failed");return 1;}
   std::vector<double> times;
   double left=0,right=0;
@@ -28,7 +28,7 @@ int main()
       std::fill_n(&pixels[((t*h+y)*w+x)*3],3,v);
     }
     auto start=Clock::now();
-    int err=am9_infer(ctx,pixels.data(),flow.data());
+    int err=am9_infer_at(ctx,pixels.data(),flow.data(),phase);
     if(err){std::printf("AM9 RIFE ADLA inference error=%d\n",err);am9_destroy(ctx);return err;}
     if(n<2)continue;
     times.push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
@@ -40,7 +40,15 @@ int main()
   }
   am9_destroy(ctx);
   std::sort(times.begin(),times.end());
-  std::printf("AM9 RIFE ADLA 128x64 one eye median=%.2fms p95=%.2fms dxA=%.2f dxB=%.2f expected ~-4/+4\n",
-              times[16],times[30],left/count,right/count);
-  return left/count<-1 && right/count>1 ? 0 : 7;
+  std::printf("AM9 RIFE ADLA %dx%d phase=%.2f one eye median=%.2fms p95=%.2fms dxA=%.2f dxB=%.2f expected %.2f/%.2f\n",
+              w,h,double(phase),times[16],times[30],left/count,right/count,-8.*phase,8.*(1.-phase));
+  return std::abs(left/count+8.*phase)<1.5 && std::abs(right/count-8.*(1.-phase))<1.5 ? 0 : 7;
+}
+
+int main()
+{
+  int status=0;
+  for(int w:{128,192})for(float phase:{.5f,.2f,.8f})
+    status=std::max(status,test(w,phase));
+  return status;
 }

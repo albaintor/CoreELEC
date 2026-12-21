@@ -107,6 +107,32 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
    assert(gpu.useExternal);
    assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.2f,argv[1],ids));
    assert(!gpu.useExternal);
+   // Distinct masks on the same pair must update both eyes at each phase.
+   for(int aw:{128,192}){
+     gpu.adlaWidth=aw;
+     gpu.adlaExact=true;
+     fields.assign(eyes*aw*aw*4,0.f);
+     for(int k=0;k<2;k++){
+       for(int eye=0;eye<eyes;eye++)for(int y=0;y<aw/2;y++)
+         for(int x=aw;x<aw*2;x++)
+           fields[((eye*aw/2+y)*2*aw+x)*4]=float(k^eye);
+       gpu.adlaData=fields.data();
+       assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,k?.8f:.2f,argv[1],ids));
+       assert(gpu.externalExact);
+       glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+       for(int eye=0;eye<eyes;eye++){
+         uint8_t rgba[4]{};
+         glReadPixels(eye*128+42,30,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+         assert(glGetError()==GL_NO_ERROR);
+         assert(rgba[0]==(eye?135:20)+90*(k^eye));
+       }
+     }
+     gpu.adlaData=nullptr;
+     assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.6f,argv[1],ids));
+     assert(!gpu.useExternal);
+   }
+   gpu.adlaWidth=128;
+   gpu.adlaExact=false;
  }
  if(level==2 || level==3){
    GLuint ids[3]{};
