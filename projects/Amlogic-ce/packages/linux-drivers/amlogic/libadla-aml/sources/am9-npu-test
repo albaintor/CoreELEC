@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+if [ "$(tr -d '\000' < /proc/device-tree/coreelec-dt-id)" != "s6_s905x5_ugoos_am9_pro" ]; then
+  echo "Expected Ugoos AM9 Pro device tree" >&2
+  exit 1
+fi
+case "${1:-}" in
+  --load)
+    if [ ! -c /dev/adla0 ] && [ ! -d /sys/module/adla_core ]; then
+      insmod /usr/lib/am9/adla_core.ko || { dmesg | grep -i adla | tail -20; exit 1; }
+    fi
+    ;;
+  "") ;;
+  *) echo "Usage: am9-npu-test [--load]" >&2; exit 2 ;;
+esac
+for attempt in 1 2 3; do
+  [ -c /dev/adla0 ] && break
+  sleep 1
+done
+dmesg | grep -i adla | tail -20
+if [ ! -c /dev/adla0 ]; then
+  echo "Missing /dev/adla0. Use am9-npu-test --load to try the experimental driver." >&2
+  exit 1
+fi
+for dev in /sys/bus/platform/devices/*adla* /sys/class/adla/adla0/device; do
+  [ -r "${dev}/kmd_version" ] || continue
+  cat "${dev}/kmd_version"
+  if [ -r "${dev}/debug/hw_info" ]; then
+    cat "${dev}/debug/hw_info"
+  fi
+  break
+done
+
+umask 077
+cache=/storage/.cache/am9-adla
+mkdir -p "${cache}"
+cd "${cache}"
+base=https://raw.githubusercontent.com/khadas/vim4_npu_sdk/0f7fd283983a623c2b4f3ae1f3135bbb85d24fc0/adla-toolkit-binary-3.1.7.4/bin/adla_plug_in/template/example/android/package
+fetch_sample() {
+  if [ -f "$1" ] && echo "$2  $1" | sha256sum -c -; then
+    return
+  fi
+  curl -fsSL --max-time 120 "${base}/$1" -o "$1.part.$$"
+  echo "$2  $1.part.$$" | sha256sum -c -
+  mv "$1.part.$$" "$1"
+}
+fetch_sample image_classify_s905x5.adla f967c1780a9a20f7ba26d8d9bf67b38d36d9d267a24a7703cdd5b704f800a7de
+fetch_sample fish_i8.bin c9cd66e880d77cc6c068c049b92ee725ec718d3c5a2389728b5d98eed0b6213b
+exec /usr/lib/am9/am9-classify "${cache}/image_classify_s905x5.adla" "${cache}/fish_i8.bin"

@@ -33,6 +33,11 @@ assert(GPU::NextLevel(3,59.94,23.976,5.,300,120)==3);
 assert(GPU::NextLevel(3,59.94,59.94,5.,120,120)==3);
 assert(GPU::NextLevel(3,59.94,59.94,5.,300,295)==3);
 assert(GPU::NextLevel(3,50.,50.,5.,250,240)==3);
+assert(GPU::NextLevel(4,59.94,59.94,5.087,227,46)==1);
+assert(GPU::NextLevel(4,59.94,59.94,5.043,220,44)==1);
+assert(GPU::NextLevel(4,59.94,59.94,2.1,92,19)==1);
+assert(GPU::NextLevel(4,59.94,59.94,2.1,19,19)==4);
+assert(GPU::NextLevel(4,59.94,23.976,5.087,227,46)==4);
 GPU gpu;
 gpu.level=3;
 gpu.adaptive=false;
@@ -90,6 +95,12 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
      }
      if(!p && t==.8f)assert(pix[(32*w+41+i*6)*4]<109);
    }
+ }
+ if(level==2 || level==3){
+   GLuint ids[3]{};
+   auto program=gpu.search.id;
+   assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.4f,argv[1],ids));
+   assert(gpu.search.id==program && gpu.flow.w==2*eyes && gpu.Depth()==0);
  }
  if(level==4 && eyes==1){
    auto luma=[&](float t){

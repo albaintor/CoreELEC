@@ -155,7 +155,7 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..f2fa5d3
+index 0000000..8b013f8
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 @@ -0,0 +1,409 @@
@@ -364,8 +364,8 @@ index 0000000..f2fa5d3
 +    const bool even=h.width%2==0 && h.height%2==0;
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
 +    if (level==4)
-+      CLog::Log(LOGINFO,"AM9 RIFE ADLA probe /dev/adla={} libadla={} libnnsdk={} backend=GLES",
-+                access("/dev/adla",F_OK)==0,access("/usr/lib/libadla.so",R_OK)==0,
++      CLog::Log(LOGINFO,"AM9 RIFE ADLA probe /dev/adla0={} libadla={} libnnsdk={} backend=GLES",
++                access("/dev/adla0",F_OK)==0,access("/usr/lib/libadla.so",R_OK)==0,
 +                access("/usr/lib/libnnsdk.so",R_OK)==0);
 +    CLog::Log(LOGINFO,"AM9 VPU selection {}x{} codec={} profile={} mvc={} amcodec={} forcedSW={} retry={} even={}",
 +              h.width,h.height,int(h.codec),int(h.profile),mvc,
@@ -1312,10 +1312,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..c479215
+index 0000000..31e95b4
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,535 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1366,10 +1366,15 @@ index 0000000..c479215
 +  static int NextLevel(int quality,double target,double display,double elapsed,
 +                       uint64_t produced,unsigned submitted)
 +  {
-+    // Only react to missing output slots during sustained normal-speed playback.
++    // A saturated renderer also throttles the producer. Require actual skips
++    // so a slow source without queue loss never trips this shortcut.
++    if(quality==4 && elapsed>=2.0 && target>=49.0 && display>=target*.97 &&
++       produced>=elapsed*target*.30 && produced<=elapsed*target*1.10 &&
++       submitted<elapsed*target*.40 && produced>submitted*1.5)
++      return 1;
 +    if(quality<=1 || elapsed<5.0 || target<49.0 || display<target*.97 ||
 +       produced<elapsed*target*.90 || produced>elapsed*target*1.10 ||
-+       submitted>=produced*.90 || submitted>=elapsed*target*.90)
++       submitted>=produced*.95 || submitted>=elapsed*target*.95)
 +      return quality;
 +    return quality>2 ? 2 : 1;
 +  }
@@ -1726,6 +1731,17 @@ index 0000000..c479215
 +      fieldA=fieldB=0;
 +      cachedPhase=-1.f;
 +    }
++    // Non-neural profiles share shaders and full-resolution textures.
++    if(fbo && width==w && height==h && views==eyes && (level==2 || level==3) &&
++       quality==1 && activeMode==neuralMode)
++    {
++      level=1;
++      flow.Init(((w/eyes+63)/64)*eyes,(h+63)/64,GL_RGBA8);
++      seeds.Init(flow.w*8,flow.h,GL_RGBA8,GL_NEAREST);
++      clean.Init(flow.w*4,flow.h*4,GL_RGBA8);
++      fieldA=fieldB=0;
++      cachedPhase=-1.f;
++    }
 +    if(fbo && (width!=w || height!=h || views!=eyes || level!=quality || activeMode!=neuralMode))Clear();
 +    if(!fbo && !Init(w,h,eyes,quality,model)){failed=true;return false;}
 +    if(!Check("GLES init"))return false;
@@ -1781,7 +1797,7 @@ index 0000000..c479215
 +        search.Bind("a",0,src[i][0]);search.Bind("b",1,src[j][0]);
 +        glUniform2f(search.Loc("size"),w,h);glUniform2f(search.Loc("grid"),flow.w,flow.h);
 +        glUniform1i(search.Loc("eyes"),eyes);glUniform1i(search.Loc("level"),level);
-+        if(!search.Draw(flow,0,0,directions.id))return false;
++        if(!search.Draw(flow,0,0,level==1?0:directions.id))return false;
 +        filter.Use();
 +        filter.Bind("field",0,flow);
 +        filter.Bind("a",1,src[i][0]);
@@ -2064,7 +2080,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..c240b8c 100644
+index 92b060b..4a80b2e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,8 @@
@@ -2111,7 +2127,7 @@ index 92b060b..c240b8c 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1198,169 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1198,172 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -2195,7 +2211,10 @@ index 92b060b..c240b8c 100644
 +          if (gap>25.0) ++g.late;
 +          ++g.total;
 +          if (meta.phase>0.025f) ++g.count;
-+          if (now-g.start>=5.0)
++          if (now-g.start>=5.0 ||
++              (quality==4 && g.adaptive && now-g.start>=2.0 &&
++               g.total<(now-g.start)*double(meta.targetFps)*.40 &&
++               meta.outputId-g.windowId>g.total*1.5))
 +          {
 +            const double seconds=now-g.start;
 +            const double display=CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
@@ -2205,7 +2224,7 @@ index 92b060b..c240b8c 100644
 +                      double(produced)/seconds,produced-g.total,display);
 +            const int nextLevel=AM9::GPU::NextLevel(quality,meta.targetFps,display,seconds,produced,g.total);
 +            const bool overload=nextLevel<quality && g.adaptive;
-+            if (overload && g.Reduce())
++            if (overload && !(quality==4 && nextLevel==1) && g.Reduce())
 +            {
 +              CLog::Log(LOGWARNING,"AM9 GLES reduced work level={} fine={} RIFE mode={}",
 +                        quality,g.Depth(),g.neuralMode);
