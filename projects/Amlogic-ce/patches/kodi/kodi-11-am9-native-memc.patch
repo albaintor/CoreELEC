@@ -153,16 +153,139 @@ index 99285d6..e412b4b 100644
    // platform specific video decoders
    if (!(hint.codecOptions & CODEC_FORCE_SOFTWARE))
    {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
+new file mode 100644
+index 0000000..bd6b080
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "AM9Motion.h"
++#include "utils/log.h"
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <dlfcn.h>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <unistd.h>
++
++namespace AM9
++{
++// No decoder buffers or GL objects cross into the SDK thread.
++class Adla
++{
++  using Clock=std::chrono::steady_clock;
++  struct Job
++  {
++    std::shared_ptr<AdlaFlow> field;
++    std::vector<float> pixels;
++    int eyes{};
++  };
++  std::mutex mutex;
++  std::condition_variable cv;
++  Job pending;
++  bool stop{};
++  std::atomic<bool> healthy{true};
++  std::thread worker;
++  void Work()
++  {
++    void* lib=dlopen("/usr/lib/librife-adla.so",RTLD_NOW|RTLD_LOCAL);
++    auto create=lib?reinterpret_cast<void*(*)(const char*)>(dlsym(lib,"am9_create")):nullptr;
++    auto infer=lib?reinterpret_cast<int(*)(void*,const float*,float*)>(dlsym(lib,"am9_infer")):nullptr;
++    auto destroy=lib?reinterpret_cast<void(*)(void*)>(dlsym(lib,"am9_destroy")):nullptr;
++    void* ctx=create && infer && destroy?create("/usr/share/am9/rife"):nullptr;
++    if(!ctx)
++    {
++      healthy=false;
++      CLog::Log(LOGERROR,"AM9 RIFE ADLA initialization failed, using Fast");
++      if(lib)dlclose(lib);
++      return;
++    }
++    unsigned completed=0;
++    double sum=0;
++    for(;;)
++    {
++      Job job;
++      {
++        std::unique_lock lock(mutex);
++        cv.wait(lock,[this]{return stop || pending.field;});
++        if(stop)break;
++        std::swap(job,pending);
++      }
++      if(job.field.use_count()==1)continue;
++      const auto begin=Clock::now();
++      job.field->data.resize(job.eyes*128*64*8);
++      int err=0;
++      for(int eye=0;eye<job.eyes && !err;eye++)
++        err=infer(ctx,job.pixels.data()+eye*128*64*6,job.field->data.data()+eye*128*64*8);
++      if(err)
++      {
++        healthy=false;
++        CLog::Log(LOGERROR,"AM9 RIFE ADLA error={} using Fast",err);
++        break;
++      }
++      job.field->ready.store(true,std::memory_order_release);
++      sum+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
++      if(++completed==1 || completed%120==0)
++        CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} avg={:.2f}ms",completed,job.eyes,sum/completed);
++    }
++    destroy(ctx);
++    dlclose(lib);
++  }
++public:
++  Adla():worker(&Adla::Work,this){}
++  ~Adla()
++  {
++    {std::lock_guard lock(mutex);stop=true;}
++    cv.notify_one();
++    worker.join();
++  }
++  std::shared_ptr<AdlaFlow> Submit(const Image& a,const Image& b,int width,int h,int eyes)
++  {
++    if(!healthy)return {};
++    Job job;
++    job.eyes=eyes;
++    job.field=std::make_shared<AdlaFlow>();
++    auto result=job.field;
++    job.pixels.resize(128*64*6*eyes);
++    const int w=width/eyes;
++    const float ratio=float(w)/(2.f*h);
++    const float fitX=std::min(1.f,ratio),fitY=std::min(1.f,1.f/ratio);
++    float* dest=job.pixels.data();
++    for(int eye=0;eye<eyes;eye++)for(auto* img:{&a,&b})
++      for(int y=0;y<64;y++)for(int x=0;x<128;x++,dest+=3)
++      {
++        float u=((x+.5f)/128-.5f)/fitX+.5f,v=((y+.5f)/64-.5f)/fitY+.5f;
++        if(u<0 || u>=1 || v<0 || v>=1)continue;
++        int i=eye*w+std::min(w-2,int(u*w)&~1),j=std::min(h-2,int(v*h)&~1);
++        auto* p=img->plane[0]+j*img->stride[0]+i;
++        float l=(.25f*(p[0]+p[1]+p[img->stride[0]]+p[img->stride[0]+1])-16.f)/219.f;
++        float cb=(img->plane[1][j/2*img->stride[1]+i/2]-128.f)/255.f;
++        float cr=(img->plane[2][j/2*img->stride[2]+i/2]-128.f)/255.f;
++        dest[0]=std::clamp(l+1.79274f*cr,0.f,1.f);
++        dest[1]=std::clamp(l-.21325f*cb-.53291f*cr,0.f,1.f);
++        dest[2]=std::clamp(l+2.1124f*cb,0.f,1.f);
++      }
++    {std::lock_guard lock(mutex);std::swap(job,pending);}
++    cv.notify_one();
++    return result;
++  }
++};
++}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..8b013f8
+index 0000000..5c4c326
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,418 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
 +#include "AM9Motion.h"
++#include "AM9Adla.h"
 +#include "DVDVideoCodecFFmpeg.h"
 +#include "DVDVideoCodecAmlogic.h"
 +#include "AMLCodec.h"
@@ -186,6 +309,7 @@ index 0000000..8b013f8
 +  int64_t captureUs{};
 +  MVC stereo;
 +  AM9FrameInfo pair;
++  std::unique_ptr<Adla> adla;
 +  inline static std::atomic<uint64_t> serial{1};
 +  uint64_t currentId{}, streamId{serial.fetch_add(1)}, outputId{};
 +  bool cut{};
@@ -363,10 +487,15 @@ index 0000000..8b013f8
 +    const bool forced=(h.codecOptions & CODEC_FORCE_SOFTWARE)!=0;
 +    const bool even=h.width%2==0 && h.height%2==0;
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++    adla.reset();
 +    if (level==4)
-+      CLog::Log(LOGINFO,"AM9 RIFE ADLA probe /dev/adla0={} libadla={} libnnsdk={} backend=GLES",
-+                access("/dev/adla0",F_OK)==0,access("/usr/lib/libadla.so",R_OK)==0,
-+                access("/usr/lib/libnnsdk.so",R_OK)==0);
++    {
++      if (access("/dev/adla0",R_OK|W_OK)==0 && access("/usr/lib/librife-adla.so",R_OK)==0 &&
++          access("/usr/share/am9/rife/if3.adla",R_OK)==0 &&
++          access("/storage/.config/am9-disable-adla",F_OK)!=0)
++        adla=std::make_unique<Adla>();
++      CLog::Log(LOGINFO,"AM9 RIFE backend={}",adla?"ADLA midpoint + GLES":"GLES");
++    }
 +    CLog::Log(LOGINFO,"AM9 VPU selection {}x{} codec={} profile={} mvc={} amcodec={} forcedSW={} retry={} even={}",
 +              h.width,h.height,int(h.codec),int(h.profile),mvc,
 +              settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEAMCODEC),forced,retrySoftware,even);
@@ -524,6 +653,8 @@ index 0000000..8b013f8
 +          ++samples;
 +        }
 +      cut=delta>samples*52;
++      pair.useAdla=bool(adla);
++      if(adla && !cut)pair.adla=adla->Submit(left,right,a.iWidth,a.iHeight,eyes);
 +      b.videoBuffer->SyncEnd();
 +      a.videoBuffer->SyncEnd();
 +      b.videoBuffer->Acquire();
@@ -750,13 +881,14 @@ index 0000000..c43b062
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..35becb9
+index 0000000..ce74a05
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,31 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
++#include <atomic>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstring>
@@ -771,6 +903,12 @@ index 0000000..35becb9
 +
 +// Allow millisecond timecode rounding in Matroska without accumulating drift.
 +inline bool Due(double next,double end) { return next<end-1000.0; }
++
++struct AdlaFlow
++{
++  std::atomic<bool> ready{false};
++  std::vector<float> data;
++};
 +
 +struct Image
 +{
@@ -894,16 +1032,19 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..2a699e1 100644
+index 8e15f89..80cbc67 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-@@ -42,8 +42,19 @@ struct DoviRpu
+@@ -42,8 +42,22 @@ struct DoviRpu
  };
 
  // should be entirely filled by all codecs
++namespace AM9 { struct AdlaFlow; }
 +struct AM9FrameInfo
 +{
 +  std::shared_ptr<CVideoBuffer> future;
++  std::shared_ptr<AM9::AdlaFlow> adla;
++  bool useAdla{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{};
 +  bool cut{};
@@ -917,7 +1058,7 @@ index 8e15f89..2a699e1 100644
  public:
    VideoPicture() = default;
    ~VideoPicture();
-@@ -191,6 +202,7 @@ public:
+@@ -191,6 +205,7 @@ public:
     * should return codecs name
     */
    virtual const char* GetName() = 0;
@@ -1312,10 +1453,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..31e95b4
+index 0000000..4adc767
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,554 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1333,6 +1474,10 @@ index 0000000..31e95b4
 +  };
 +  // Keep the previous pair resident while the next source is uploaded.
 +  // Alternate reconstruction targets while Kodi samples the previous image.
++  Tex external[2];
++  const float* adlaData{};
++  bool useExternal{},reportedAdla{};
++  unsigned used{},missed{};
 +  Tex src[3][3],targets[2][3],flow,clean,seeds;
 +  int writeIndex{};
 +  int nextSlot{};
@@ -1401,6 +1546,8 @@ index 0000000..31e95b4
 +    for(auto& set:src)for(auto& t:set)t.Clear();
 +    for(auto& set:targets)for(auto& t:set)t.Clear();
 +    for(auto& t:fine)t.Clear();
++    for(auto& t:external)t.Clear();
++    reportedAdla=useExternal=false;used=missed=0;
 +    directions.Clear();refine.Clear();
 +    seeds.Clear();scan.Clear();
 +    clean.Clear();filter.Clear();flow.Clear();net.Clear();search.Clear();warp.Clear();
@@ -1779,8 +1926,21 @@ index 0000000..31e95b4
 +    }
 +    if(fieldA!=a.serial || fieldB!=b.serial || (rifeReady && precise))
 +    {
-+      stage=rifeReady ? "RIFE inference" : "motion search";
-+      if(rifeReady)
++      useExternal=adlaData && !rifeReady && level==1;
++      stage=useExternal?"ADLA flow upload":rifeReady?"RIFE inference":"motion search";
++      if(useExternal)
++      {
++        const float ratio=float(w)/(2.f*eyes*h);
++        net.fitX=std::min(1.f,ratio);
++        net.fitY=std::min(1.f,1.f/ratio);
++        for(int eye=0;eye<eyes;eye++)
++        {
++          if(!external[eye].id)external[eye].Init(256,64,GL_RGBA16F);
++          glBindTexture(GL_TEXTURE_2D,external[eye].id);
++          glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,64,GL_RGBA,GL_FLOAT,adlaData+eye*128*64*8);
++        }
++      }
++      else if(rifeReady)
 +      {
 +        for(int eye=0;eye<eyes;eye++)
 +          if(!net.Infer(src[i],src[j],eye,eyes,precise?phase:.5f,a.serial,b.serial)){error="RIFE FP16 framebuffer failed";return false;}
@@ -1827,7 +1987,7 @@ index 0000000..31e95b4
 +    glUniform1f(warp.Loc("phase"),phase);
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
-+    glUniform1i(warp.Loc("neural"),rifeReady?(precise?2:1):0);
++    glUniform1i(warp.Loc("neural"),useExternal?1:rifeReady?(precise?2:1):0);
 +    glUniform2f(warp.Loc("fit"),net.fitX,net.fitY);
 +
 +    // U and V share coordinates, confidence and visibility. Render together.
@@ -1836,10 +1996,10 @@ index 0000000..31e95b4
 +    {
 +      glUniform1i(warp.Loc("chroma"),p);
 +      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
-+      for(int eye=0;eye<(rifeReady?eyes:1);++eye)
++      for(int eye=0;eye<((rifeReady || useExternal)?eyes:1);++eye)
 +      {
-+        warp.Bind("flow",2,rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
-+        int extent=output[p].w/(rifeReady?eyes:1);
++        warp.Bind("flow",2,useExternal?external[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
++        int extent=output[p].w/((rifeReady || useExternal)?eyes:1);
 +        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
 +      }
 +      if(!Check(stage))return false;
@@ -2080,19 +2240,20 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..4a80b2e 100644
+index 92b060b..89387f4 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,9 @@
   */
 
  #include "LinuxRendererGLES.h"
 +#include "AM9GLES.h"
++#include "../DVDCodecs/Video/AM9Motion.h"
 +#include <chrono>
 
  #include "RenderFactory.h"
  #include "ServiceBroker.h"
-@@ -253,6 +255,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+@@ -253,6 +256,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
      buf.videoBuffer->Release();
    }
    buf.videoBuffer = picture.videoBuffer;
@@ -2100,7 +2261,7 @@ index 92b060b..4a80b2e 100644
    buf.videoBuffer->Acquire();
    buf.loaded = false;
    buf.m_srcPrimaries = picture.color_primaries;
-@@ -273,6 +276,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+@@ -273,6 +277,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
  void CLinuxRendererGLES::ReleaseBuffer(int idx)
  {
    CPictureBuffer &buf = m_buffers[idx];
@@ -2108,7 +2269,7 @@ index 92b060b..4a80b2e 100644
    if (buf.videoBuffer)
    {
      buf.videoBuffer->Release();
-@@ -422,6 +426,8 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
+@@ -422,6 +427,8 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
    // references alone so the renderer can keep presenting the last frame.
    if (!saveBuffers)
    {
@@ -2117,7 +2278,7 @@ index 92b060b..4a80b2e 100644
      for (int i = 0; i < m_NumYUVBuffers; i++)
      {
        DeleteTexture(i);
-@@ -1082,6 +1088,9 @@ void CLinuxRendererGLES::UnInit()
+@@ -1082,6 +1089,9 @@ void CLinuxRendererGLES::UnInit()
    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
    glFinish();
@@ -2127,7 +2288,7 @@ index 92b060b..4a80b2e 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1198,172 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1199,192 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -2162,7 +2323,12 @@ index 92b060b..4a80b2e 100644
 +      m_am9->lastId=0;
 +      m_am9Fallback=false;
 +    }
-+    m_am9->precompute=!meta.cut;
++    m_am9->precompute=!meta.cut && !meta.useAdla;
++    // Lock the choice on the first interpolated output of this pair.
++    m_am9->adlaData=nullptr;
++    if(!m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
++       meta.adla->data.size()==size_t(meta.views)*128*64*8)
++      m_am9->adlaData=meta.adla->data.data();
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
 +    {
 +      AM9::GPU::Frame f;
@@ -2181,6 +2347,7 @@ index 92b060b..4a80b2e 100644
 +      const bool ok=m_am9->Render(frame(slot.videoBuffer,meta.currentId),frame(meta.future.get(),meta.futureId),
 +                           slot.image.width,slot.image.height,meta.views,quality,meta.phase,
 +                           "/usr/share/kodi/am9/flownet.bin",ids);
++      m_am9->adlaData=nullptr;
 +      if (m_am9->prior && !m_am9->reportedPrior)
 +      {
 +        CLog::Log(LOGWARNING,"AM9 GLES pre-existing GL error {} before MEMC",m_am9->prior);
@@ -2189,6 +2356,15 @@ index 92b060b..4a80b2e 100644
 +      if (ok && meta.outputId!=m_am9->lastId)
 +      {
 +        auto& g=*m_am9;
++        if(meta.useAdla && meta.phase>.025f)
++        {
++          if(g.useExternal)++g.used;else ++g.missed;
++          if(!g.reportedAdla && g.useExternal)
++          {
++            g.reportedAdla=true;
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={}",meta.views);
++          }
++        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;
 +        g.lastId=meta.outputId;
 +        const double now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2222,6 +2398,11 @@ index 92b060b..4a80b2e 100644
 +            CLog::Log(LOGINFO,"AM9 GLES level={} submitted/s={:.2f} interpolated/s={:.2f} gaps>25ms={} maxGap={:.1f}ms generated/s={:.2f} skipped={} display={:.3f}",
 +                      quality,g.total/seconds,g.count/seconds,g.late,g.maxGap,
 +                      double(produced)/seconds,produced-g.total,display);
++            if(meta.useAdla)
++            {
++              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={}",g.used,g.missed);
++              g.used=g.missed=0;
++            }
 +            const int nextLevel=AM9::GPU::NextLevel(quality,meta.targetFps,display,seconds,produced,g.total);
 +            const bool overload=nextLevel<quality && g.adaptive;
 +            if (overload && !(quality==4 && nextLevel==1) && g.Reduce())
@@ -2247,7 +2428,7 @@ index 92b060b..4a80b2e 100644
 +    };
 +    if (!m_am9->failed)
 +    {
-+      const int effective=m_am9Fallback ? 1 : std::min(meta.quality,m_am9->ceiling);
++      const int effective=(m_am9Fallback || meta.useAdla) ? 1 : std::min(meta.quality,m_am9->ceiling);
 +      // CPU access is required only when uploading missing planes. A mode
 +      // switch recreates the texture cache, including on an error retry.
 +      const bool reset=!m_am9->fbo || effective!=m_am9->level ||
@@ -2269,7 +2450,7 @@ index 92b060b..4a80b2e 100644
 +        m_am9->net.allowCompute=false;
 +        restore.active=render(effective);
 +      }
-+      if (!restore.active && effective==4)
++      if (!restore.active && (effective==4 || (meta.useAdla && !m_am9Fallback)))
 +      {
 +        CLog::Log(LOGWARNING,"AM9 RIFE unavailable, using Fast GLES: {}",m_am9->error);
 +        if (!readA)slot.videoBuffer->SyncStart();

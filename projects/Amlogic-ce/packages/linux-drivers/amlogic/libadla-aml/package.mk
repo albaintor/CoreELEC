@@ -17,11 +17,20 @@ unpack() {
 }
 
 make_target() {
+  ${CXX} ${CXXFLAGS} -std=c++17 -fPIC -shared -Wl,-soname,librife-adla.so -I"${PKG_BUILD}/usr/include" "${PKG_BUILD}/rife.cpp" \
+    ${LDFLAGS} -ldl -o "${PKG_BUILD}/librife-adla.so"
+  ${CXX} ${CXXFLAGS} -std=c++17 "${PKG_BUILD}/bench.cpp" ${LDFLAGS} -L"${PKG_BUILD}" \
+    -lrife-adla -o "${PKG_BUILD}/am9-rife-test"
   ${CC} ${CFLAGS} -I"${PKG_BUILD}/usr/include" "${PKG_BUILD}/classify.c" \
     ${LDFLAGS} -L"${PKG_BUILD}/usr/lib/aarch64-linux-gnu" -lnnsdk -o "${PKG_BUILD}/am9-classify"
 }
 
 makeinstall_target() {
+  for stage in 0 1 2 3; do
+    install -Dm0644 "${PKG_BUILD}/if${stage}.adla" "${INSTALL}/usr/share/am9/rife/if${stage}.adla"
+  done
+  install -Dm0755 "${PKG_BUILD}/am9-rife-test" "${INSTALL}/usr/bin/am9-rife-test"
+  install -Dm0755 "${PKG_BUILD}/librife-adla.so" "${INSTALL}/usr/lib/librife-adla.so"
   for lib in libadla.so libnnsdk.so; do
     install -Dm0755 "${PKG_BUILD}/usr/lib/aarch64-linux-gnu/${lib}" "${INSTALL}/usr/lib/${lib}"
   done

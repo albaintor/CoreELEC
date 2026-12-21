@@ -49,7 +49,7 @@ Sur un panoramique, comparer les profils sur le même plan. Vérifier les contou
 - Fast conserve sa grille de 64 puis 16 pixels. Balanced et Detail sélectionnent séparément les déplacements avant et arrière parmi les candidats communs. Les deux champs sont écrits simultanément. Les passes locales vérifient la cohérence aller-retour et comparent les déplacements près des occultations. Balanced utilise des grilles supplémentaires de 6 et 4 pixels et Detail ajoute une grille de 2 pixels. Ces pas sont exprimés en pixels source approximatifs. Les shaders parcourent les grilles entières et écartent tôt les zones fiables. Le choix de mouvement est commun à Y, U et V.
 - L’analyse classique peut commencer lors de la présentation d’une image source, sauf sur coupure. Kodi évite les synchronisations de tampons déjà en texture. La copie GE2D et les transferts des nouvelles sources restent nécessaires. Le contexte GLES reste celui de Kodi.
 - Ultimate utilise RIFE 4.6 sur le GPU avec des proportions conservées. AM9 RIFE - Motion analysis propose 128 × 64 à mi-intervalle, 128 × 64 à chaque phase (défaut) ou 256 × 160 à chaque phase. Le mode à mi-intervalle adapte les déplacements à chaque instant. Les modes Exact recalculent les vecteurs et le masque à l’instant demandé. Ils peuvent perdre beaucoup d’images. Les poids sont installés dans /usr/share/kodi/am9/flownet.bin.
-- En réglages avancés, AM9 RIFE - GPU compute active les convolutions résiduelles par groupes de 64 invocations avec mémoire partagée si GLES 3.1 est disponible. La ligne AM9 RIFE donne la taille, exact et compute. En cas d’indisponibilité, le moteur revient aux shaders de fragments. Un échec du réseau déclenche Fast. La ligne ADLA probe teste seulement la présence de trois chemins usuels. La sonde ne lance aucune inférence. RIFE reste sur GLES.
+- En réglages avancés, AM9 RIFE - GPU compute active les convolutions résiduelles par groupes de 64 invocations avec mémoire partagée si GLES 3.1 est disponible. En mode GLES, la ligne AM9 RIFE donne la taille, exact et compute. En cas d’indisponibilité, le moteur revient aux shaders de fragments. Un échec du réseau déclenche Fast. Avec le pilote chargé, Ultimate sélectionne le calcul ADLA décrit ci-dessous.
 - Les deux options sur Off rétablissent le choix normal du décodeur et de la fréquence à la prochaine ouverture. Revenir au mode automatique du projecteur si le SBS était forcé.
 - Audio et sous-titres suivent les chemins Kodi existants. La duplication des sous-titres et menus dans les deux vues SBS n'est pas implémentée. Si une vidéo saccade ou ne démarre pas, désactiver le niveau correspondant puis relancer.
 
@@ -90,3 +90,30 @@ Sur Amlogic-no aarch64, les paquets adla-aml et libadla-aml installent le pilote
 En SSH, lancer `am9-npu-test --load`. La commande charge le module jusqu’au redémarrage, recherche /dev/adla0 et lance le classifieur Linux sur l’exemple S905X5 du SDK Khadas. Sans --load, le pilote doit déjà être chargé. Le premier essai nécessite Internet pour deux téléchargements vérifiés par SHA-256 dans /storage/.cache/am9-adla.
 
 Attendre `ADLA fish top1=2 expected=2` et un code de retour nul. Un échec 3 indique le refus du modèle, 4 l’entrée, 5 la sortie et 6 une classe inattendue. En cas d’échec, conserver la sortie complète et `dmesg | grep -i adla | tail -40`. Ce test ne mesure ni les performances de RIFE ni l’AI-SR.
+
+## RIFE 4.6 sur ADLA (expérimental)
+
+Depuis une image contenant déjà les deux paquets ADLA, nettoyer seulement libadla-aml et kodi avant de reconstruire. Le pilote reste manuel. Après chaque démarrage, hors lecture, exécuter `am9-npu-test --load`, puis `am9-rife-test`. Le second test lance les quatre blocs sur une translation de huit pixels et affiche la médiane et le 95e centile par œil, hors extraction et affichage. Les moyennes dxA et dxB doivent approcher −4 et +4. Le code 7 signale un déplacement insuffisant ou inversé. Les codes 10 à 13 concernent l’entrée, 20 à 23 la sortie et 30 à 33 les valeurs du bloc indiqué par le dernier chiffre.
+
+Sélectionner Ultimate en 2D ou 3D puis démarrer le film. Si /dev/adla0 est accessible, le décodeur envoie deux vignettes RGB par œil à un seul thread ADLA. Ce thread traite les yeux successivement, en parallèle du décodage et du rendu. Il conserve au plus une paire en attente. Les coupures sont exclues. Les quatre blocs INT8 produisent les déplacements et le masque à mi-intervalle en 128 × 64 par œil. Le CPU réalise les rééchantillonnages et les déformations entre blocs. GLES reconstruit les plans YUV à la résolution de lecture. Les options Exact et GPU compute concernent le chemin GLES seul.
+
+Le journal `AM9 RIFE ADLA completed` mesure les paires calculées. `AM9 RIFE ADLA interpolated` compte les images intermédiaires soumises avec le champ ADLA et `fallbackFast` celles calculées avec Fast, y compris si le champ arrive en retard. Le choix reste fixe pour une paire. Le niveau GLES 1 indique que Fast est prêt à prendre le relais. Une fréquence HDMI de 59,94 Hz ne suffit pas à valider la cadence réelle.
+
+Pour forcer l’ancien chemin Ultimate GLES, créer `/storage/.config/am9-disable-adla` et rouvrir le film. Supprimer ce fichier pour réactiver ADLA. Sans pilote, Ultimate reprend les réglages GLES. Les autres profils conservent leur chemin habituel.
+
+### Reproduire les quatre modèles
+
+Dans un répertoire vide, lancer export-adla.py avec le chemin du fichier flownet.bin du paquet am9rife (NumPy 1.26.4, ONNX 1.17 et ONNX Runtime 1.21.1). Le script vérifie les poids, exporte les quatre IFBlocks et prépare 24 paires synthétiques de calibration. Les modèles fournis proviennent du compilateur Khadas vim4_npu_sdk 0f7fd283983a623c2b4f3ae1f3135bbb85d24fc0, adla-toolkit-binary-3.1.7.4. Le SDK nécessite Git LFS. Avec adla_convert dans le PATH, exécuter dans le même répertoire :
+
+```sh
+for i in 0 1 2 3; do
+  s=$((8 >> i))
+  c=12
+  if [ "${i}" = 0 ]; then c=7; fi
+  adla_convert --model-type onnx --model "if${i}.onnx" --inputs features \
+    --input-shapes "${c},$((64/s)),$((128/s))" --dtypes float32 --outputs delta \
+    --quantize-dtype int8 --source-file "cal${i}.txt" --target-platform PRODUCT_PID0XA005 \
+    --batch-size 1 --outdir "out${i}" || exit 1
+  cp "out${i}/if${i}_int8.adla" "if${i}.adla"
+done
+```

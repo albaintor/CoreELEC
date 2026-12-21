@@ -96,6 +96,18 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
      if(!p && t==.8f)assert(pix[(32*w+41+i*6)*4]<109);
    }
  }
+ if(level==1){
+   GLuint ids[3]{};
+   std::vector<float> fields(eyes*128*64*8);
+   gpu.adlaData=fields.data();
+   assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
+   assert(gpu.useExternal);
+   gpu.adlaData=nullptr;
+   assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.8f,argv[1],ids));
+   assert(gpu.useExternal);
+   assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.2f,argv[1],ids));
+   assert(!gpu.useExternal);
+ }
  if(level==2 || level==3){
    GLuint ids[3]{};
    auto program=gpu.search.id;
