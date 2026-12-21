@@ -50,5 +50,5 @@ int main()
   int status=0;
   for(int w:{128,192})for(float phase:{.5f,.2f,.8f})
     status=std::max(status,test(w,phase));
-  return status;
+  return std::max(status,test(256,.5f));
 }

@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..755f80e 100644
+index a3b7215..1508a90 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,71 @@ msgstr ""
+@@ -26264,3 +26264,75 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -74,11 +74,15 @@ index a3b7215..755f80e 100644
 +msgctxt "#39867"
 +msgid "192 x 96 - Midpoint (ADLA) / 128 x 64 (GLES)"
 +msgstr ""
++
++msgctxt "#39868"
++msgid "Ultimate HD - 256 x 128 Midpoint (ADLA) / 128 x 64 (GLES)"
++msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..fc0f1ff 100755
+index 62710ba..4aa7181 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,57 @@
+@@ -47,6 +47,58 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -129,6 +133,7 @@ index 62710ba..fc0f1ff 100755
 +              <option label="39865">1</option>
 +              <option label="39866">2</option>
 +              <option label="39867">3</option>
++              <option label="39868">4</option>
 +            </options>
 +          </constraints>
 +          <control type="list" format="string" />
@@ -160,7 +165,7 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..81da0d6
+index 0000000..adb820a
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 @@ -0,0 +1,148 @@
@@ -248,7 +253,7 @@ index 0000000..81da0d6
 +    dlclose(lib);
 +  }
 +public:
-+  explicit Adla(int mode):W(mode>=2?192:128),H(W/2),exact(mode==1 || mode==2),worker(&Adla::Work,this){}
++  explicit Adla(int mode):W(mode==4?256:mode>=2?192:128),H(W/2),exact(mode==1 || mode==2),worker(&Adla::Work,this){}
 +  ~Adla()
 +  {
 +    {std::lock_guard lock(mutex);stop=true;}
@@ -314,7 +319,7 @@ index 0000000..81da0d6
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..2e1a985
+index 0000000..43a1306
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 @@ -0,0 +1,431 @@
@@ -528,7 +533,7 @@ index 0000000..2e1a985
 +    adla.reset();
 +    if (level==4)
 +    {
-+      int mode=std::clamp(settings->GetInt("videoplayer.am9rifemode"),0,3);
++      int mode=std::clamp(settings->GetInt("videoplayer.am9rifemode"),0,4);
 +      if (access("/dev/adla0",R_OK|W_OK)==0 && access("/usr/lib/librife-adla.so",R_OK)==0 &&
 +          access("/usr/share/am9/rife/if3.adla",R_OK)==0 &&
 +          access("/storage/.config/am9-disable-adla",F_OK)!=0)
@@ -1506,10 +1511,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..36f4a9c
+index 0000000..1f30233
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,747 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -1528,7 +1533,8 @@ index 0000000..36f4a9c
 +  // Keep the previous pair resident while the next source is uploaded.
 +  // Alternate reconstruction targets while Kodi samples the previous image.
 +  Tex external[2],trajectory[2];
-+  Pass stabilize;
++  Pass stabilize,guide;
++  Tex coarse[2];
 +  const float* adlaData{};
 +  int adlaWidth{128};
 +  bool adlaExact{},externalExact{};
@@ -1604,6 +1610,8 @@ index 0000000..36f4a9c
 +    for(auto& t:fine)t.Clear();
 +    for(auto& t:external)t.Clear();
 +    for(auto& t:trajectory)t.Clear();
++    for(auto& t:coarse)t.Clear();
++    guide.Clear();
 +    stabilize.Clear();
 +    externalExact=reportedAdla=useExternal=false;used=missed=0;
 +    directions.Clear();refine.Clear();
@@ -1959,8 +1967,11 @@ index 0000000..36f4a9c
 +     if(rounded<best){best=rounded;v=center;}
 +     const vec2 axes[4]=vec2[4](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1));
 +     for(int radius=4;radius>0 && best>.005;radius/=2){
-+       for(int k=0;k<4;k++){
-+         vec2 trial=center+axes[k]*float(radius);
++       int lanes=(exact==2 && radius<=2)?8:4;
++       for(int k=0;k<lanes;k++){
++         vec2 axis=axes[k%4];
++         if(k>=4)axis=vec2(k%2==0?1.:-1.,k<6?1.:-1.);
++         vec2 trial=center+axis*float(radius);
 +         float e=cost(trial)+.001*length(trial-seed);
 +         if(e<best){best=e;v=trial;}
 +       }
@@ -1992,9 +2003,10 @@ index 0000000..36f4a9c
 + }
 + result=vec4(v,mask,1.-smoothstep(.025,.12,best));
 +})",error))return false;
-+    auto& t=trajectory[eye];
-+    const int gw=externalExact?adlaWidth:(width/views+11)/12;
-+    const int gh=externalExact?adlaWidth/2:(height+11)/12;
++    const bool hd=adlaWidth==256 && !externalExact;
++    auto& t=hd?coarse[eye]:trajectory[eye];
++    const int gw=(externalExact || hd)?adlaWidth:(width/views+11)/12;
++    const int gh=(externalExact || hd)?adlaWidth/2:(height+11)/12;
 +    if(t.id && (t.w!=gw || t.h!=gh))t.Clear();
 +    if(!t.id)t.Init(gw,gh,GL_RGBA16F);
 +    stabilize.Use();
@@ -2002,12 +2014,62 @@ index 0000000..36f4a9c
 +    stabilize.Bind("b",1,src[j][0]);
 +    stabilize.Bind("raw",2,external[eye]);
 +    glUniform1f(stabilize.Loc("time"),externalExact?phase:.5f);
-+    glUniform1i(stabilize.Loc("exact"),externalExact?1:0);
++    glUniform1i(stabilize.Loc("exact"),hd?2:externalExact?1:0);
 +    glUniform1i(stabilize.Loc("eye"),eye);
 +    glUniform1i(stabilize.Loc("eyes"),views);
 +    glUniform2f(stabilize.Loc("grid"),t.w,t.h);
 +    glUniform2f(stabilize.Loc("fit"),net.fitX,net.fitY);
-+    return stabilize.Draw(t);
++    if(!stabilize.Draw(t))return false;
++    if(!hd)return true;
++    // Resolve motion boundaries once per source pair. Compare the interpolated
++    // vector against nearby surfaces, using original luma in this eye only.
++    if(!guide.id && !guide.Init(R"(
++uniform sampler2D a,b,field;
++uniform int eye,eyes;
++uniform vec2 grid;
++out vec4 result;
++vec2 p,lo,hi,px;
++float residual(vec2 v){
++ vec2 d=.5*v*px;
++ vec2 u=clamp(p-d,lo,hi),w=clamp(p+d,lo,hi);
++ vec2 r=px*vec2(1.,2.);
++ return .5*abs(texture(a,u).r-texture(b,w).r)
++       +.25*abs(texture(a,clamp(u+r,lo,hi)).r-texture(b,clamp(w+r,lo,hi)).r)
++       +.25*abs(texture(a,clamp(u-r,lo,hi)).r-texture(b,clamp(w-r,lo,hi)).r);
++}
++void main(){
++ vec2 uv=gl_FragCoord.xy/grid;
++ px=1./vec2(textureSize(a,0));
++ p=vec2((uv.x+float(eye))/float(eyes),uv.y);
++ lo=vec2(float(eye)/float(eyes),0)+.5*px;
++ hi=vec2(float(eye+1)/float(eyes),1)-.5*px;
++ vec4 seed=texture(field,uv),chosen=seed;
++ float best=residual(seed.xy);
++ if(best>.025 && seed.z>.08 && seed.z<.92){
++   ivec2 extent=textureSize(field,0);
++   ivec2 origin=ivec2(floor(uv*vec2(extent)-.5));
++   for(int k=0;k<4;k++){
++     ivec2 q=clamp(origin+ivec2(k%2,k/2),ivec2(0),extent-1);
++     vec4 candidate=texelFetch(field,q,0);
++     if(distance(candidate.xy,seed.xy)<.5)continue;
++     float e=residual(candidate.xy)+.012;
++     if(e<best){best=e;chosen=candidate;}
++   }
++ }
++ result=vec4(chosen.xyz,1.-smoothstep(.045,.18,best));
++})",error))return false;
++    auto& out=trajectory[eye];
++    const int ow=std::min(480,(width/views+3)/4),oh=std::min(270,(height+3)/4);
++    if(out.id && (out.w!=ow || out.h!=oh))out.Clear();
++    if(!out.id)out.Init(ow,oh,GL_RGBA16F);
++    guide.Use();
++    guide.Bind("a",0,src[i][0]);
++    guide.Bind("b",1,src[j][0]);
++    guide.Bind("field",2,t);
++    glUniform1i(guide.Loc("eye"),eye);
++    glUniform1i(guide.Loc("eyes"),views);
++    glUniform2f(guide.Loc("grid"),ow,oh);
++    return guide.Draw(out);
 +  }
 +
 +  bool Upload(int slot,const Frame& frame)
@@ -2108,7 +2170,7 @@ index 0000000..36f4a9c
 +      return true;
 +    }
 +    if(fieldA!=a.serial || fieldB!=b.serial || (rifeReady && precise) ||
-+       externalExact || (adlaExact && adlaData))
++       externalExact || (adlaData && (adlaExact || !useExternal)))
 +    {
 +      useExternal=adlaData && !rifeReady && level==1;
 +      externalExact=useExternal && adlaExact;
@@ -2429,7 +2491,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..2d865a6 100644
+index 92b060b..f5cd3e0 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,9 @@
@@ -2504,7 +2566,7 @@ index 92b060b..2d865a6 100644
 +      m_am9->Clear();
 +      m_am9->adaptive=settings->GetBool("videoplayer.am9adaptive");
 +      const int mode=settings->GetInt("videoplayer.am9rifemode");
-+      m_am9->neuralMode=mode==3 ? 0 : std::clamp(mode,0,2);
++      m_am9->neuralMode=mode>=3 ? 0 : std::clamp(mode,0,2);
 +      m_am9->net.allowCompute=settings->GetBool("videoplayer.am9compute");
 +      m_am9->refinement=-1;
 +      m_am9->streamId=meta.streamId;
@@ -2519,7 +2581,7 @@ index 92b060b..2d865a6 100644
 +    m_am9->adlaExact=meta.adla && meta.adla->exact;
 +    const int aw=meta.adla?meta.adla->width:128;
 +    m_am9->adlaWidth=aw;
-+    if((aw==128 || aw==192) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
++    if((aw==128 || aw==192 || aw==256) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
 +       meta.adla->data.size()==size_t(meta.views)*aw*aw*4)
 +      m_am9->adlaData=meta.adla->data.data();
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
@@ -2555,7 +2617,7 @@ index 92b060b..2d865a6 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.externalExact?"anchored-v2":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;

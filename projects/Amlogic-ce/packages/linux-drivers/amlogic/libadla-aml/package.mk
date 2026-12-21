@@ -29,6 +29,7 @@ makeinstall_target() {
   for stage in 0 1 2 3; do
     install -Dm0644 "${PKG_BUILD}/if${stage}.adla" "${INSTALL}/usr/share/am9/rife/if${stage}.adla"
     install -Dm0644 "${PKG_BUILD}/hd/if${stage}.adla" "${INSTALL}/usr/share/am9/rife/hd/if${stage}.adla"
+    install -Dm0644 "${PKG_BUILD}/ultimate/if${stage}.adla" "${INSTALL}/usr/share/am9/rife/ultimate/if${stage}.adla"
   done
   install -Dm0755 "${PKG_BUILD}/am9-rife-test" "${INSTALL}/usr/bin/am9-rife-test"
   install -Dm0755 "${PKG_BUILD}/librife-adla.so" "${INSTALL}/usr/lib/librife-adla.so"

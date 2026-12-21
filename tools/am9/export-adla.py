@@ -12,7 +12,7 @@ weights = Path(sys.argv[1])
 if hashlib.sha256(weights.read_bytes()).hexdigest() != 'f334ed2260149ce0188a6dcf049844e8b0cdd912e01cbcfb63553157d2508958':
     raise ValueError('Expected am9rife/models/rife-v4.6/flownet.bin')
 f = weights.open('rb')
-W, H = (192, 96) if "--hd" in sys.argv else (128, 64)
+W, H = (256, 128) if "--ultimate" in sys.argv else (192, 96) if "--hd" in sys.argv else (128, 64)
 
 
 def export(stage, channels, s):

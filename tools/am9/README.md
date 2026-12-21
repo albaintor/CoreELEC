@@ -93,7 +93,7 @@ Attendre `ADLA fish top1=2 expected=2` et un code de retour nul. Un échec 3 ind
 
 ## RIFE 4.6 sur ADLA (expérimental)
 
-Depuis une image qui comporte déjà les paquets ADLA, nettoyer seulement libadla-aml et kodi avant de reconstruire. Le pilote reste manuel. Après le démarrage, hors lecture, exécuter `am9-npu-test --load`, puis `am9-rife-test`. Ce test mesure un œil pour les deux tailles aux phases 0,5, 0,2 et 0,8. Les déplacements attendus changent avec la phase. Une erreur 7 indique un écart de plus de 1,5 pixel sur la translation de huit pixels. Les codes 10 à 13 concernent l’entrée, 20 à 23 la sortie et 30 à 33 les valeurs du bloc indiqué par le dernier chiffre.
+Depuis une image qui comporte déjà les paquets ADLA, nettoyer seulement libadla-aml et kodi avant de reconstruire. Le pilote reste manuel. Après le démarrage, hors lecture, exécuter `am9-npu-test --load`, puis `am9-rife-test`. Ce test mesure un œil pour les tailles 128 et 192 aux phases 0,5, 0,2 et 0,8, puis en 256 × 128 à la phase 0,5. Les déplacements attendus changent avec la phase. Une erreur 7 indique un écart de plus de 1,5 pixel sur la translation de huit pixels. Les codes 10 à 13 concernent l’entrée, 20 à 23 la sortie et 30 à 33 les valeurs du bloc indiqué par le dernier chiffre.
 
 Choisir Ultimate puis AM9 RIFE - Motion analysis. Relancer la vidéo après chaque changement. Le réglage est commun aux lectures 2D et 3D.
 
@@ -103,6 +103,11 @@ Choisir Ultimate puis AM9 RIFE - Motion analysis. Relancer la vidéo après chaq
 | 1 | 128 × 64 Exact | Réglage par défaut, premier essai conseillé en 2D |
 | 2 | 192 × 96 Exact | Plus de détails, vérifier les délais sur la box |
 | 3 | 192 × 96 Midpoint | Une inférence par paire et par œil, stabilisation GLES |
+| 4 | Ultimate HD 256 × 128 Midpoint | Une inférence par paire et par œil, affinage GPU guidé par la luminance |
+
+Ultimate HD est expérimental. Commencer en 2D à 23,976 i/s. La trace `trajectory=guided-hd` confirme le passage dans le nouveau rendu. Le GPU vérifie les vecteurs sur la grille du modèle puis compare les trajectoires voisines sur une grille au quart des dimensions source, plafonnée à 480 × 270 par œil. Il réutilise le résultat aux phases suivantes de la paire. Sans ADLA, le mode 4 utilise le repli GLES 128 × 64 Midpoint.
+
+À 23,976 i/s, le budget moyen pour les calculs ADLA est de 41,7 ms par paire, soit 20,85 ms par œil en stéréo avec le traitement séquentiel actuel. Vérifier aussi `submitted/s`, `skipped` et `fallbackFast` sur une scène de 30 secondes.
 
 En Exact, le thread ADLA calcule les deux vecteurs et le masque de visibilité à chaque instant demandé par le décodeur. Le Mali recentre les deux déplacements selon la phase, conserve le masque et vérifie la trajectoire sur la luminance source avant de reconstruire les plans YUV. La trace `trajectory=anchored-v2` identifie cette correction. `am9-rife-test` mesure la sortie brute du NPU avant correction. Chaque résultat est publié dès que les deux yeux sont prêts en stéréo. Les images originales et les changements de plan ne demandent aucune inférence. Midpoint conserve la correction de trajectoire par la luminance source. L’option GPU compute concerne uniquement le chemin GLES sans ADLA.
 
@@ -114,7 +119,7 @@ Pour forcer l’ancien chemin Ultimate GLES, créer `/storage/.config/am9-disabl
 
 ### Reproduire les quatre blocs de chaque résolution
 
-Dans un répertoire vide, lancer export-adla.py avec le chemin du fichier flownet.bin du paquet am9rife (NumPy 1.26.4, ONNX 1.17 et ONNX Runtime 1.21.1). Pour 192 × 96, ajouter --hd après le chemin, utiliser un autre répertoire et remplacer 64/s et 128/s dans la commande par 96/s et 192/s. Le script vérifie les poids, exporte les quatre IFBlocks et prépare 24 paires synthétiques de calibration. Les modèles fournis proviennent du compilateur Khadas vim4_npu_sdk 0f7fd283983a623c2b4f3ae1f3135bbb85d24fc0, adla-toolkit-binary-3.1.7.4. Le SDK nécessite Git LFS. Avec adla_convert dans le PATH, exécuter dans le même répertoire :
+Dans un répertoire vide, lancer export-adla.py avec le chemin du fichier flownet.bin du paquet am9rife (NumPy 1.26.4, ONNX 1.17 et ONNX Runtime 1.21.1). Pour 192 × 96, ajouter --hd après le chemin, utiliser un autre répertoire et remplacer 64/s et 128/s dans la commande par 96/s et 192/s. Pour Ultimate HD, utiliser --ultimate et remplacer 64/s et 128/s par 128/s et 256/s. Le script vérifie les poids, exporte les quatre IFBlocks et prépare 24 paires synthétiques de calibration. Les modèles fournis proviennent du compilateur Khadas vim4_npu_sdk 0f7fd283983a623c2b4f3ae1f3135bbb85d24fc0, adla-toolkit-binary-3.1.7.4. La calibration des fichiers Ultimate HD fournis a utilisé une exécution NumPy des blocs flottants. La régénération avec ONNX Runtime peut produire des différences numériques. Le SDK nécessite Git LFS. Avec adla_convert dans le PATH, exécuter dans le même répertoire :
 
 ```sh
 for i in 0 1 2 3; do

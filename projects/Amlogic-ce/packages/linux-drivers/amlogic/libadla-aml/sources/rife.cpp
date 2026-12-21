@@ -59,8 +59,18 @@ int run(Network& net,const float* a,const float* b,float* result,float phase)
     for(int y=0;y<h;y++)for(int x=0;x<w;x++)
     {
       float* v=&net.input[(y*w+x)*channels];
+      if(stage==3)
+      {
+        const float* f=&net.state[(y*W+x)*5];
+        sample<3>(a,W,H,x+f[0],y+f[1],v);
+        sample<3>(b,W,H,x+f[2],y+f[3],v+3);
+        v[6]=phase;
+        v[7]=f[4];
+        std::copy_n(f,4,v+8);
+        continue;
+      }
       std::fill_n(v,channels,0.f);
-      const int count=s==1?1:4;
+      constexpr int count=4;
       for(int k=0;k<count;k++)
       {
         const int i=x*s+(s-1)/2+(k&1),j=y*s+(s-1)/2+(k>>1);
@@ -98,21 +108,26 @@ int run(Network& net,const float* a,const float* b,float* result,float phase)
       {
         float value=raw[base+c*4];
         if(!std::isfinite(value) || std::abs(value)>512.f)return 30+stage;
-        net.delta[(y*w+x)*5+c]=value;
+        if(stage==3)net.state[(y*W+x)*5+c]+=value;
+        else net.delta[(y*w+x)*5+c]=value;
+      }
+      // The final residual is already at full resolution. Fuse the
+      // pixel shuffle, accumulation and output without resampling.
+      if(stage==3)
+      {
+        const float* f=&net.state[(y*W+x)*5];
+        float* p=result+(y*2*W+x)*4;
+        std::copy_n(f,4,p);
+        std::fill_n(p+4*W,4,1.f/(1.f+std::exp(-f[4])));
       }
     }
+    if(stage==3)break;
     for(int y=0;y<H;y++)for(int x=0;x<W;x++)
     {
       float d[5];
       sample<5>(net.delta.data(),w,h,(x+.5f)/s-.5f,(y+.5f)/s-.5f,d);
       float* f=&net.state[(y*W+x)*5];
       for(int c=0;c<5;c++)f[c]+=d[c]*(c<4?s:1);
-      if(stage==3)
-      {
-        float* p=result+(y*2*W+x)*4;
-        std::copy_n(f,4,p);
-        std::fill_n(p+4*W,4,1.f/(1.f+std::exp(-f[4])));
-      }
     }
   }
   return 0;
@@ -121,12 +136,12 @@ int run(Network& net,const float* a,const float* b,float* result,float phase)
 
 extern "C" void* am9_create_v2(const char* root,int width)
 {
-  if(width!=128 && width!=192)return nullptr;
+  if(width!=128 && width!=192 && width!=256)return nullptr;
   auto net=std::make_unique<Network>(width);
   if(!net->create || !net->destroy || !net->set || !net->get)return nullptr;
   for(int i=0;i<4;i++)
   {
-    net->paths[i]=std::string(root)+(width==192?"/hd/if":"/if")+std::to_string(i)+".adla";
+    net->paths[i]=std::string(root)+(width==256?"/ultimate/if":width==192?"/hd/if":"/if")+std::to_string(i)+".adla";
     aml_config cfg{};
     cfg.typeSize=sizeof(cfg);
     cfg.nbgType=NN_ADLA_FILE;

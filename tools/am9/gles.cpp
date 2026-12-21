@@ -107,6 +107,16 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
    assert(gpu.useExternal);
    assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.2f,argv[1],ids));
    assert(!gpu.useExternal);
+   // Late HD midpoint must replace Fast, then stay cached for the next phase.
+   gpu.adlaWidth=256;
+   fields.assign(eyes*256*256*4,0.f);
+   gpu.adlaData=fields.data();
+   assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.4f,argv[1],ids));
+   assert(gpu.useExternal && gpu.guide.id);
+   gpu.adlaData=nullptr;
+   assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.8f,argv[1],ids));
+   assert(gpu.useExternal);
+   for(int eye=0;eye<eyes;eye++)assert(gpu.trajectory[eye].w==w/eyes/4);
    // Distinct masks on the same pair must update both eyes at each phase.
    for(int aw:{128,192}){
      gpu.adlaWidth=aw;
@@ -281,7 +291,7 @@ for(int aw:{128,192})for(bool still:{false,true}){
 }
 // Feed known midpoint vectors with a common bias and a scale error. The
 // lower half moves vertically in the opposite direction to the upper half.
-for(int h:{360,1080})for(int speed:{0,1,2}){
+for(int aw:{128,256})for(int h:{360,1080})for(int speed:{0,1,2}){
  const int w=h*16/9;
  GPU::Frame frames[2];
  std::vector<uint8_t> data[2][3];
@@ -298,14 +308,14 @@ for(int h:{360,1080})for(int speed:{0,1,2}){
    }
    for(int y=0;y<h;y++)for(int x=0;x<w;x++)data[i][0][w*y+x]=pixel(x,y,5*i);
  }
- std::vector<float> f(256*64*4,.5f);
- for(int y=0;y<64;y++)for(int x=0;x<128;x++){
-   float* v=&f[(256*y+x)*4];
+ std::vector<float> f(aw*aw*4,.5f);
+ for(int y=0;y<aw/2;y++)for(int x=0;x<aw;x++){
+   float* v=&f[(2*aw*y+x)*4];
    v[0]=-.22f;v[2]=.04f;
-   float dy=(y<32?1.f:-1.f)*speed*2.5f*64/h;
+   float dy=(y<aw/4?1.f:-1.f)*speed*2.5f*(aw/2)/h;
    v[1]=-dy-.13f;v[3]=dy+.07f;
  }
- gpu.adlaData=f.data();
+ gpu.adlaWidth=aw;gpu.adlaData=f.data();
  int n=0,error=0;
  for(float t:{.4f,.8f,.2f,.6f}){
    GLuint ids[3]{};
@@ -320,9 +330,10 @@ for(int h:{360,1080})for(int speed:{0,1,2}){
      error+=abs(int(pix[(y*w+x)*4])-pixel(x,y,int(t*5+.5f)));n++;
    }
  }
+
+ std::cout<<"ADLA synthetic width="<<aw<<" h="<<h<<" dy="<<5*speed<<" MAE "<<double(error)/n<<std::endl;
  assert(double(error)/n<(speed?5.:.1));
- std::cout<<"ADLA synthetic h="<<h<<" dy="<<5*speed<<" MAE "<<double(error)/n<<std::endl;
- gpu.adlaData=nullptr;
+ gpu.adlaWidth=128;gpu.adlaData=nullptr;
  gpu.Clear();
 }
 for(int profile:{1,2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2,3}){
