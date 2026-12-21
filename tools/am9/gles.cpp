@@ -39,6 +39,13 @@ assert(GPU::NextLevel(4,59.94,59.94,2.1,92,19)==1);
 assert(GPU::NextLevel(4,59.94,59.94,2.1,19,19)==4);
 assert(GPU::NextLevel(4,59.94,23.976,5.087,227,46)==4);
 GPU gpu;
+std::vector<FlowHalf> packed;
+auto pack=[&](const std::vector<float>& f){
+  int w=gpu.adlaWidth;
+  packed.resize(f.size()/2);
+  for(size_t i=0;i<f.size();i+=4*w*w)PackFlow(f.data()+i,packed.data()+i/2,w);
+  return packed.data();
+};
 gpu.level=3;
 gpu.adaptive=false;
 assert(!gpu.Reduce() && gpu.Depth()==3);
@@ -99,7 +106,7 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
  if(level==1){
    GLuint ids[3]{};
    std::vector<float> fields(eyes*128*64*8);
-   gpu.adlaData=fields.data();
+   gpu.adlaData=pack(fields);
    assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
    assert(gpu.useExternal);
    gpu.adlaData=nullptr;
@@ -110,13 +117,23 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
    // Late HD midpoint must replace Fast, then stay cached for the next phase.
    gpu.adlaWidth=256;
    fields.assign(eyes*256*256*4,0.f);
-   gpu.adlaData=fields.data();
+   gpu.adlaData=pack(fields);
    assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.4f,argv[1],ids));
    assert(gpu.useExternal && gpu.guide.id);
    gpu.adlaData=nullptr;
    assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.8f,argv[1],ids));
    assert(gpu.useExternal);
    for(int eye=0;eye<eyes;eye++)assert(gpu.trajectory[eye].w==w/eyes/4);
+   gpu.lean=true;
+   for(bool direct:{false,true}){
+     gpu.projectionOnly=direct;
+     gpu.adlaData=pack(fields);
+     assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
+     assert(gpu.useExternal && gpu.trajectory[0].w==256);
+     assert(gpu.Render(frames[1],frames[2],w,h,eyes,1,.6f,argv[1],ids));
+     assert(gpu.times.samples[2].n);
+   }
+   gpu.lean=gpu.projectionOnly=false;
    // Distinct masks on the same pair must update both eyes at each phase.
    for(int aw:{128,192}){
      gpu.adlaWidth=aw;
@@ -126,7 +143,7 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
        for(int eye=0;eye<eyes;eye++)for(int y=0;y<aw/2;y++)
          for(int x=aw;x<aw*2;x++)
            fields[((eye*aw/2+y)*2*aw+x)*4]=float(k^eye);
-       gpu.adlaData=fields.data();
+       gpu.adlaData=pack(fields);
        assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,k?.8f:.2f,argv[1],ids));
        assert(gpu.externalExact);
        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
@@ -211,7 +228,7 @@ for(int direction:{-1,1}){
      v[0]=fg?-32*direction*t:0;v[2]=fg?32*direction*(1-t):0;
      v[aw*4]=fg?.5f:((u<128)==(direction>0)?.30f:.70f);
    }
-   gpu.adlaData=f.data();
+   gpu.adlaData=pack(f);
    GLuint ids[3]{};
    assert(gpu.Render(frames[0],frames[1],w,h,1,1,t,argv[1],ids));
    for(int p=0;p<3;p++){
@@ -234,7 +251,8 @@ for(int direction:{-1,1}){
 }
 // Replay the measured per-phase mean vectors on a known translation.
 // The source texture and constant fields are synthetic, not captured video.
-for(int aw:{128,192})for(bool still:{false,true}){
+for(int mode:{0,1,2})for(bool still:{false,true}){
+ const int aw=mode==0?128:192;gpu.lean=mode==2;
  const int w=1920,h=1080;
  const int shift=still?0:(aw==128?135:90);
  GPU::Frame frames[2];
@@ -267,7 +285,7 @@ for(int aw:{128,192})for(bool still:{false,true}){
      float* v=&f[(2*aw*y+x)*4];
      v[0]=a;v[1]=0;v[2]=b;v[3]=0;
    }
-   gpu.adlaData=f.data();
+   gpu.adlaData=pack(f);
    GLuint ids[3]{};
    assert(gpu.Render(frames[0],frames[1],w,h,1,1,t,argv[1],ids));
    assert(gpu.externalExact);
@@ -289,6 +307,7 @@ for(int aw:{128,192})for(bool still:{false,true}){
  gpu.adlaData=nullptr;gpu.adlaExact=false;gpu.adlaWidth=128;
  gpu.Clear();
 }
+gpu.lean=false;
 // Feed known midpoint vectors with a common bias and a scale error. The
 // lower half moves vertically in the opposite direction to the upper half.
 for(int aw:{128,256})for(int h:{360,1080})for(int speed:{0,1,2}){
@@ -315,7 +334,7 @@ for(int aw:{128,256})for(int h:{360,1080})for(int speed:{0,1,2}){
    float dy=(y<aw/4?1.f:-1.f)*speed*2.5f*(aw/2)/h;
    v[1]=-dy-.13f;v[3]=dy+.07f;
  }
- gpu.adlaWidth=aw;gpu.adlaData=f.data();
+ gpu.adlaWidth=aw;gpu.adlaData=pack(f);
  int n=0,error=0;
  for(float t:{.4f,.8f,.2f,.6f}){
    GLuint ids[3]{};

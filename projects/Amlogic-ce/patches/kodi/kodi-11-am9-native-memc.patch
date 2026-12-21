@@ -165,10 +165,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..adb820a
+index 0000000..7c3c30d
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,175 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Motion.h"
@@ -177,6 +177,7 @@ index 0000000..adb820a
 +#include <chrono>
 +#include <condition_variable>
 +#include <dlfcn.h>
++#include <deque>
 +#include <memory>
 +#include <mutex>
 +#include <thread>
@@ -191,12 +192,16 @@ index 0000000..adb820a
 +  struct Job
 +  {
 +    std::vector<std::shared_ptr<AdlaFlow>> fields;
-+    std::vector<float> pixels;
++    std::shared_ptr<std::vector<float>> pixels;
 +    int eyes{};
 +  };
 +  std::mutex mutex;
 +  std::condition_variable cv;
-+  Job pending;
++  std::deque<Job> pending;
++  // Only the producer mutates this cache. Shared buffers are immutable
++  // once submitted, including while the worker is reading the previous pair.
++  std::shared_ptr<const std::vector<float>> previous;
++  uint64_t previousId{};
 +  bool stop{};
 +  std::atomic<bool> healthy{true};
 +  const int W,H;
@@ -216,6 +221,7 @@ index 0000000..adb820a
 +      if(lib)dlclose(lib);
 +      return;
 +    }
++    std::vector<float> raw(W*H*8);
 +    unsigned completed=0;
 +    double sum=0;
 +    for(;;)
@@ -223,18 +229,22 @@ index 0000000..adb820a
 +      Job job;
 +      {
 +        std::unique_lock lock(mutex);
-+        cv.wait(lock,[this]{return stop || !pending.fields.empty();});
++        cv.wait(lock,[this]{return stop || !pending.empty();});
 +        if(stop)break;
-+        std::swap(job,pending);
++        job=std::move(pending.front());
++        pending.pop_front();
 +      }
 +      for(auto& field:job.fields)
 +      {
 +        if(field.use_count()==1)continue;
 +        const auto begin=Clock::now();
-+        field->data.resize(job.eyes*W*H*8);
++        field->data.resize(job.eyes*W*H*4);
 +        int err=0;
 +        for(int eye=0;eye<job.eyes && !err;eye++)
-+          err=infer(ctx,job.pixels.data()+eye*W*H*6,field->data.data()+eye*W*H*8,field->phase);
++        {
++          err=infer(ctx,job.pixels->data()+eye*W*H*6,raw.data(),field->phase);
++          if(!err)PackFlow(raw.data(),field->data.data()+eye*W*H*4,W);
++        }
 +        if(err)
 +        {
 +          healthy=false;
@@ -261,7 +271,7 @@ index 0000000..adb820a
 +    worker.join();
 +  }
 +  std::vector<std::shared_ptr<AdlaFlow>> Submit(const Image& a,const Image& b,int width,int h,
-+      int eyes,double next,double interval,double start,double end)
++      int eyes,double next,double interval,double start,double end,uint64_t idA,uint64_t idB)
 +  {
 +    if(!healthy)return {};
 +    Job job;
@@ -280,7 +290,9 @@ index 0000000..adb820a
 +    }
 +    if(job.fields.empty())return {};
 +    auto result=job.fields;
-+    job.pixels.resize(W*H*6*eyes);
++    const size_t plane=size_t(W)*H*3;
++    job.pixels=std::make_shared<std::vector<float>>(plane*2*eyes);
++    const bool reuse=previous && previousId==idA && previous->size()==job.pixels->size();
 +    const int w=width/eyes;
 +    const float ratio=float(w)/(2.f*h);
 +    const float fitX=std::min(1.f,ratio),fitY=std::min(1.f,1.f/ratio);
@@ -288,8 +300,15 @@ index 0000000..adb820a
 +    // high-frequency detail alias into apparent motion in the NPU input.
 +    const int dx=std::max(0,int(w/(W*fitX)*.25f));
 +    const int dy=std::max(0,int(h/(H*fitY)*.25f));
-+    float* dest=job.pixels.data();
++    float* dest=job.pixels->data();
 +    for(int eye=0;eye<eyes;eye++)for(auto* img:{&a,&b})
++    {
++      if(img==&a && reuse)
++      {
++        std::copy_n(previous->data()+(eye*2+1)*plane,plane,dest);
++        dest+=plane;
++        continue;
++      }
 +      for(int y=0;y<H;y++)for(int x=0;x<W;x++,dest+=3)
 +      {
 +        float u=((x+.5f)/W-.5f)/fitX+.5f,v=((y+.5f)/H-.5f)/fitY+.5f;
@@ -311,7 +330,15 @@ index 0000000..adb820a
 +        dest[1]=std::clamp(l-.21325f*cb-.53291f*cr,0.f,1.f);
 +        dest[2]=std::clamp(l+2.1124f*cb,0.f,1.f);
 +      }
-+    {std::lock_guard lock(mutex);std::swap(job,pending);}
++    }
++    previous=job.pixels;
++    previousId=idB;
++    {
++      std::lock_guard lock(mutex);
++      // Absorb short decoder bursts. Bound latency on seeks and overload.
++      if(pending.size()==2)pending.pop_front();
++      pending.push_back(std::move(job));
++    }
 +    cv.notify_one();
 +    return result;
 +  }
@@ -319,7 +346,7 @@ index 0000000..adb820a
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..43a1306
+index 0000000..4adaef1
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 @@ -0,0 +1,431 @@
@@ -699,15 +726,15 @@ index 0000000..43a1306
 +          ++samples;
 +        }
 +      cut=delta>samples*52;
++      pair.futureId=serial.fetch_add(1);
 +      pair.useAdla=bool(adla);
 +      if(adla && !cut)
-+        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts);
++        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts,currentId,pair.futureId);
 +      b.videoBuffer->SyncEnd();
 +      a.videoBuffer->SyncEnd();
 +      b.videoBuffer->Acquire();
 +      pair.future=std::shared_ptr<CVideoBuffer>(b.videoBuffer,[](CVideoBuffer* p){p->Release();});
 +      pair.currentId=currentId;
-+      pair.futureId=serial.fetch_add(1);
 +      pair.views=eyes;
 +      pair.quality=level;
 +      pending=true;
@@ -936,10 +963,10 @@ index 0000000..c43b062
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..1d7de0a
+index 0000000..a50ea0a
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,55 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -959,13 +986,34 @@ index 0000000..1d7de0a
 +// Allow millisecond timecode rounding in Matroska without accumulating drift.
 +inline bool Due(double next,double end) { return next<end-1000.0; }
 +
++// Upload a single RGBA16F texel per motion sample. Both anchored
++// trajectories only need B-A and the previous-frame visibility.
++#if defined(__aarch64__)
++using FlowHalf = __fp16;
++#else
++using FlowHalf = _Float16;
++#endif
++static_assert(sizeof(FlowHalf)==2);
++inline void PackFlow(const float* raw,FlowHalf* out,int w)
++{
++  for(int y=0;y<w/2;y++,raw+=w*8)
++    for(int x=0;x<w;x++,out+=4)
++    {
++      const auto* p=raw+4*x;
++      out[0]=FlowHalf(p[2]-p[0]);
++      out[1]=FlowHalf(p[3]-p[1]);
++      out[2]=FlowHalf(p[4*w]);
++      out[3]=FlowHalf(1.f);
++    }
++}
++
 +struct AdlaFlow
 +{
 +  int width{128};
 +  float phase{.5f};
 +  bool exact{};
 +  std::atomic<bool> ready{false};
-+  std::vector<float> data;
++  std::vector<FlowHalf> data;
 +};
 +
 +struct Image
@@ -1511,19 +1559,93 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..1f30233
+index 0000000..9bb48b3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,852 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
++#include <chrono>
++#include "../DVDCodecs/Video/AM9Motion.h"
 +
 +namespace AM9
 +{
 +// All methods run in Kodi's current GLES context. No CPU readback.
 +struct GPU
 +{
++  // Sparse asynchronous samples. Poll only after submission, never wait
++  // for a result. CPU times include driver backpressure, GPU times do not.
++  struct Timings
++  {
++    using Clock=std::chrono::steady_clock;
++    static constexpr GLenum elapsed=0x88BF,disjoint=0x8FBB;
++    struct Sample
++    {
++      GLuint id{};
++      bool pending{};
++      double cpu{},gpu{};
++      unsigned n{},valid{};
++      double CPU()const{return n?cpu/n:0.;}
++      double GPUms()const{return valid?gpu/valid:0.;}
++      void Reset(){cpu=gpu=0.;n=valid=0;}
++    };
++    Sample samples[3];
++    bool supported{},checked{},enabled{},sample{};
++    unsigned tick{};
++    void Clear()
++    {
++      for(auto& s:samples)if(s.id)glDeleteQueries(1,&s.id);
++      *this=Timings{};
++    }
++    void Frame(bool active)
++    {
++      enabled=active;
++      sample=active && (++tick%11)==1;
++      if(!sample)return;
++      if(!checked){
++        checked=true;
++        GLint n=0;glGetIntegerv(GL_NUM_EXTENSIONS,&n);
++        for(int i=0;i<n;++i){
++          const auto* ext=glGetStringi(GL_EXTENSIONS,i);
++          if(ext && !std::strcmp(reinterpret_cast<const char*>(ext),"GL_EXT_disjoint_timer_query"))
++            supported=true;
++        }
++      }
++      if(!supported)return;
++      GLint busy=0;glGetQueryiv(elapsed,GL_CURRENT_QUERY,&busy);
++      if(busy){sample=false;return;}
++      GLint invalid=0;glGetIntegerv(disjoint,&invalid);
++      for(auto& s:samples){
++        if(!s.id)glGenQueries(1,&s.id);
++        if(!s.pending)continue;
++        if(invalid){s.pending=false;continue;}
++        GLuint ready=0;glGetQueryObjectuiv(s.id,GL_QUERY_RESULT_AVAILABLE,&ready);
++        if(ready){
++          GLuint ns=0;glGetQueryObjectuiv(s.id,GL_QUERY_RESULT,&ns);
++          s.pending=false;
++          if(ns && ns<1000000000u){s.gpu+=ns/1e6;++s.valid;}
++        }
++      }
++    }
++    struct Scope
++    {
++      Sample& s;
++      bool cpu,query;
++      Clock::time_point begin;
++      Scope(Timings& t,int index):s(t.samples[index]),cpu(t.enabled),
++        query(t.sample && t.supported && !s.pending && s.id)
++      {
++        if(cpu)begin=Clock::now();
++        if(query)glBeginQuery(elapsed,s.id);
++      }
++      ~Scope()
++      {
++        if(query){glEndQuery(elapsed);s.pending=true;}
++        if(cpu){s.cpu+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();++s.n;}
++      }
++    };
++  } times;
 +  struct Frame
 +  {
 +    uint64_t serial{};
@@ -1535,7 +1657,8 @@ index 0000000..1f30233
 +  Tex external[2],trajectory[2];
 +  Pass stabilize,guide;
 +  Tex coarse[2];
-+  const float* adlaData{};
++  const FlowHalf* adlaData{};
++  bool lean{},projectionOnly{};
 +  int adlaWidth{128};
 +  bool adlaExact{},externalExact{};
 +  bool useExternal{},reportedAdla{};
@@ -1605,6 +1728,7 @@ index 0000000..1f30233
 +  }
 +  void Clear()
 +  {
++    times.Clear();
 +    for(auto& set:src)for(auto& t:set)t.Clear();
 +    for(auto& set:targets)for(auto& t:set)t.Clear();
 +    for(auto& t:fine)t.Clear();
@@ -1638,7 +1762,8 @@ index 0000000..1f30233
 +    for(int p=0;p<3;p++)
 +    {
 +      int s=p?2:1;
-+      for(auto& set:src)set[p].Init(w/s,h/s,GL_R8);
++      times.Clear();
++    for(auto& set:src)set[p].Init(w/s,h/s,GL_R8);
 +      for(auto& output:targets)
 +      {
 +        output[p].Init(w/s,h/s,GL_R8);
@@ -1938,6 +2063,7 @@ index 0000000..1f30233
 +                   texture(b,clamp(x+(1.-time)*v*px,lo,hi)).r));
 +}
 +float cost(vec2 v){
++ if(exact==3)return (diff(vec2(0),v)+diff(vec2(-2,1),v)+diff(vec2(2,-1),v))/3.;
 + return .2*(diff(vec2(0),v)+diff(vec2(-3,-2),v)+diff(vec2(2,-3),v)
 +           +diff(vec2(-2,3),v)+diff(vec2(3,2),v));
 +}
@@ -1949,10 +2075,32 @@ index 0000000..1f30233
 + hi=vec2(float(eye+1)/float(eyes),1)-.5*px;
 + p=vec2((uv.x+float(eye))/float(eyes),uv.y);
 + vec2 guard=.5/vec2(textureSize(raw,0));
-+ vec2 loc=clamp(((uv-.5)*fit+.5)*vec2(.5,1.),guard,vec2(.5,1.)-guard);
++ vec2 loc=clamp((uv-.5)*fit+.5,guard,1.-guard);
 + vec4 f=texture(raw,loc);
-+ vec2 seed=(f.zw-f.xy)*dim/(fit*vec2(.5*float(eyes),1.)*vec2(textureSize(raw,0)));
-+ float mask=texture(raw,loc+vec2(.5,0)).r;
++ vec2 seed=f.xy*dim/(fit*vec2(float(eyes),1.)*vec2(textureSize(raw,0)));
++ float mask=f.z;
++ if(exact==4){result=vec4(seed,mask,1.);return;}
++ if(exact==3){
++   // A bounded source check. Keep large neural motions on occlusions.
++   vec2 v=seed;
++   if(length(seed)<5. && cost(vec2(0))<.006)v=vec2(0);
++   else if(mask>.10 && mask<.90){
++     float best=cost(seed);
++     if(best>.008){
++       vec2 center=round(seed);
++       const vec2 axes[13]=vec2[13](vec2(0),vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1),
++                                      vec2(2,0),vec2(-2,0),vec2(0,2),vec2(0,-2),
++                                      vec2(3,0),vec2(-3,0),vec2(0,3),vec2(0,-3));
++       for(int k=0;k<13;k++){
++         vec2 trial=center+axes[k];
++         float e=cost(trial)+.002*length(trial-seed);
++         if(e<best){best=e;v=trial;}
++         if(best<.005)break;
++       }
++     }
++   }
++   result=vec4(v,mask,1.);return;
++ }
 + if(exact!=0){
 +   // A single compact field for Y and UV. Skip local search on stationary
 +   // detail and reliable matches. Avoid switching sources at occlusions.
@@ -2003,10 +2151,11 @@ index 0000000..1f30233
 + }
 + result=vec4(v,mask,1.-smoothstep(.025,.12,best));
 +})",error))return false;
-+    const bool hd=adlaWidth==256 && !externalExact;
++    const bool compact=lean && adlaWidth>=192;
++    const bool hd=adlaWidth==256 && !externalExact && !compact;
 +    auto& t=hd?coarse[eye]:trajectory[eye];
-+    const int gw=(externalExact || hd)?adlaWidth:(width/views+11)/12;
-+    const int gh=(externalExact || hd)?adlaWidth/2:(height+11)/12;
++    const int gw=(externalExact || hd || compact)?adlaWidth:(width/views+11)/12;
++    const int gh=(externalExact || hd || compact)?adlaWidth/2:(height+11)/12;
 +    if(t.id && (t.w!=gw || t.h!=gh))t.Clear();
 +    if(!t.id)t.Init(gw,gh,GL_RGBA16F);
 +    stabilize.Use();
@@ -2014,7 +2163,7 @@ index 0000000..1f30233
 +    stabilize.Bind("b",1,src[j][0]);
 +    stabilize.Bind("raw",2,external[eye]);
 +    glUniform1f(stabilize.Loc("time"),externalExact?phase:.5f);
-+    glUniform1i(stabilize.Loc("exact"),hd?2:externalExact?1:0);
++    glUniform1i(stabilize.Loc("exact"),compact?(projectionOnly?4:3):hd?2:externalExact?1:0);
 +    glUniform1i(stabilize.Loc("eye"),eye);
 +    glUniform1i(stabilize.Loc("eyes"),views);
 +    glUniform2f(stabilize.Loc("grid"),t.w,t.h);
@@ -2075,6 +2224,7 @@ index 0000000..1f30233
 +  bool Upload(int slot,const Frame& frame)
 +  {
 +    if(keys[slot]==frame.serial)return true;
++    Timings::Scope upload(times,0);
 +    glActiveTexture(GL_TEXTURE0);
 +    for(int p=0;p<3;++p)
 +    {
@@ -2146,6 +2296,7 @@ index 0000000..1f30233
 +      nextSlot=(nextSlot+1)%3;
 +      return k;
 +    };
++    times.Frame(adlaData!=nullptr);
 +    int i=slot(a.serial,b.serial);
 +    if(!Upload(i,a)){error="Invalid source planes";return false;}
 +    if(!Check("source upload"))return false;
@@ -2177,17 +2328,18 @@ index 0000000..1f30233
 +      stage=useExternal?"ADLA flow upload":rifeReady?"RIFE inference":"motion search";
 +      if(useExternal)
 +      {
++        Timings::Scope motion(times,1);
 +        const float ratio=float(w)/(2.f*eyes*h);
 +        net.fitX=std::min(1.f,ratio);
 +        net.fitY=std::min(1.f,1.f/ratio);
 +        for(int eye=0;eye<eyes;eye++)
 +        {
 +          glActiveTexture(GL_TEXTURE0);
-+          if(external[eye].id && external[eye].w!=2*adlaWidth)external[eye].Clear();
-+          if(!external[eye].id)external[eye].Init(2*adlaWidth,adlaWidth/2,GL_RGBA16F);
++          if(external[eye].id && external[eye].w!=adlaWidth)external[eye].Clear();
++          if(!external[eye].id)external[eye].Init(adlaWidth,adlaWidth/2,GL_RGBA16F);
 +          glBindTexture(GL_TEXTURE_2D,external[eye].id);
-+          glTexSubImage2D(GL_TEXTURE_2D,0,0,0,2*adlaWidth,adlaWidth/2,GL_RGBA,GL_FLOAT,
-+                          adlaData+eye*adlaWidth*adlaWidth*4);
++          glTexSubImage2D(GL_TEXTURE_2D,0,0,0,adlaWidth,adlaWidth/2,GL_RGBA,GL_HALF_FLOAT,
++                          adlaData+eye*adlaWidth*adlaWidth*2);
 +          if(!Stabilize(i,j,eye,phase))return false;
 +        }
 +      }
@@ -2233,6 +2385,7 @@ index 0000000..1f30233
 +    if(phase<=.025f)return original();
 +    writeIndex^=1;
 +    auto& output=targets[writeIndex];
++    Timings::Scope reconstruction(times,2);
 +    stage="YUV reconstruction";
 +    warp.Use();
 +    glUniform1f(warp.Loc("phase"),phase);
@@ -2491,7 +2644,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..f5cd3e0 100644
+index 92b060b..423c9d6 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,9 @@
@@ -2539,7 +2692,7 @@ index 92b060b..f5cd3e0 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1199,197 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1199,210 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -2566,6 +2719,8 @@ index 92b060b..f5cd3e0 100644
 +      m_am9->Clear();
 +      m_am9->adaptive=settings->GetBool("videoplayer.am9adaptive");
 +      const int mode=settings->GetInt("videoplayer.am9rifemode");
++      m_am9->lean=m_am9->adaptive && mode>=2;
++      m_am9->projectionOnly=false;
 +      m_am9->neuralMode=mode>=3 ? 0 : std::clamp(mode,0,2);
 +      m_am9->net.allowCompute=settings->GetBool("videoplayer.am9compute");
 +      m_am9->refinement=-1;
@@ -2582,7 +2737,7 @@ index 92b060b..f5cd3e0 100644
 +    const int aw=meta.adla?meta.adla->width:128;
 +    m_am9->adlaWidth=aw;
 +    if((aw==128 || aw==192 || aw==256) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
-+       meta.adla->data.size()==size_t(meta.views)*aw*aw*4)
++       meta.adla->data.size()==size_t(meta.views)*aw*aw*2)
 +      m_am9->adlaData=meta.adla->data.data();
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
 +    {
@@ -2617,7 +2772,7 @@ index 92b060b..f5cd3e0 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;
@@ -2657,6 +2812,17 @@ index 92b060b..f5cd3e0 100644
 +            if(meta.useAdla)
 +            {
 +              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={}",g.used,g.missed);
++              auto& t=g.times.samples;
++              CLog::Log(LOGINFO,"AM9 GLES profile upload/motion/warp CPUms={:.2f}/{:.2f}/{:.2f} GPUms={:.2f}/{:.2f}/{:.2f} samples={}/{}/{} timer={} compact={} projection={}",
++                        t[0].CPU(),t[1].CPU(),t[2].CPU(),t[0].GPUms(),t[1].GPUms(),t[2].GPUms(),
++                        t[0].valid,t[1].valid,t[2].valid,g.times.supported,g.lean,g.projectionOnly);
++              for(auto& sample:t)sample.Reset();
++              if(g.lean && !g.projectionOnly && g.used>g.missed*4 &&
++                 AM9::GPU::NextLevel(2,meta.targetFps,display,seconds,produced,g.total)==1)
++              {
++                g.projectionOnly=true;
++                CLog::Log(LOGINFO,"AM9 GLES reducing refinement, retaining ADLA trajectories");
++              }
 +              g.used=g.missed=0;
 +            }
 +            const int nextLevel=AM9::GPU::NextLevel(quality,meta.targetFps,display,seconds,produced,g.total);
