@@ -34,6 +34,19 @@ assert(GPU::NextLevel(3,59.94,59.94,5.,120,120)==3);
 assert(GPU::NextLevel(3,59.94,59.94,5.,300,295)==3);
 assert(GPU::NextLevel(3,50.,50.,5.,250,240)==3);
 GPU gpu;
+gpu.level=3;
+gpu.adaptive=false;
+assert(!gpu.Reduce() && gpu.Depth()==3);
+gpu.adaptive=true;
+for(int n:{2,1,0})assert(gpu.Reduce() && gpu.Depth()==n);
+assert(!gpu.Reduce());
+gpu.refinement=-1;
+gpu.level=4;
+gpu.neuralMode=2;
+assert(gpu.Reduce() && gpu.neuralMode==1);
+assert(gpu.Reduce() && gpu.neuralMode==0);
+assert(!gpu.Reduce());
+gpu.neuralMode=1;
 GLuint fbo;glGenFramebuffers(1,&fbo);
 glBindFramebuffer(GL_FRAMEBUFFER,fbo);
 for(int eyes:{1,2})for(int level=1;level<=4;level++){
@@ -77,6 +90,36 @@ for(int eyes:{1,2})for(int level=1;level<=4;level++){
      }
      if(!p && t==.8f)assert(pix[(32*w+41+i*6)*4]<109);
    }
+ }
+ if(level==4 && eyes==1){
+   auto luma=[&](float t){
+     GLuint ids[3]{};
+     assert(gpu.Render(frames[0],frames[1],w,h,eyes,4,t,argv[1],ids));
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+     std::vector<uint8_t> pixels(w*h*4);
+     glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+     assert(glGetError()==GL_NO_ERROR);
+     return pixels;
+   };
+   const auto first=luma(.2f);
+   const auto later=luma(.8f);
+   assert(first!=later);
+   const bool computed=gpu.net.compute.id!=0;
+   gpu.Clear();
+   gpu.net.allowCompute=false;
+   const auto reference=luma(.2f);
+   double error=0;
+   for(size_t i=0;i<first.size();i+=4)error+=std::abs(int(first[i])-reference[i]);
+   std::cout<<"RIFE compute="<<computed<<" fragment MAE="<<error/(w*h)<<std::endl;
+   assert(error/(w*h)<1.);
+   gpu.neuralMode=0;
+   luma(.4f);
+   assert(!gpu.precise);
+   gpu.neuralMode=2;
+   luma(.4f);
+   assert(gpu.net.W==256 && gpu.net.H==160 && gpu.precise);
+   gpu.neuralMode=1;
+   gpu.net.allowCompute=true;
  }
  gpu.Clear();
  std::cout<<eyes<<" view(s) profile "<<level<<" OK"<<std::endl;
