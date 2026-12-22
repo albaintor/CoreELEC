@@ -346,10 +346,10 @@ index 0000000..7c3c30d
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..cf025c1
+index 0000000..5c6b925
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,484 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -597,9 +597,14 @@ index 0000000..cf025c1
 +    if (level==4)
 +    {
 +      int mode=std::clamp(settings->GetInt("videoplayer.am9rifemode"),0,4);
-+      if (access("/dev/adla0",R_OK|W_OK)==0 && access("/usr/lib/librife-adla.so",R_OK)==0 &&
-+          access("/usr/share/am9/rife/if3.adla",R_OK)==0 &&
-+          access("/storage/.config/am9-disable-adla",F_OK)!=0)
++      const bool device=access("/dev/adla0",R_OK|W_OK)==0;
++      const bool library=access("/usr/lib/librife-adla.so",R_OK)==0;
++      const bool model=access("/usr/share/am9/rife/if3.adla",R_OK)==0;
++      const bool disabled=access("/storage/.config/am9-disable-adla",F_OK)==0;
++      if (!device || !library || !model || disabled)
++        CLog::Log(LOGINFO,"AM9 ADLA unavailable deviceRW={} library={} model={} disabled={}",
++                  device,library,model,disabled);
++      if (device && library && model && !disabled)
 +        adla=std::make_unique<Adla>(mode);
 +      CLog::Log(LOGINFO,"AM9 RIFE backend={} mode={}",adla?"ADLA + GLES":"GLES",mode);
 +    }
@@ -811,9 +816,21 @@ index 0000000..cf025c1
 +
 +std::unique_ptr<CDVDVideoCodec> Create(CProcessInfo& info, CDVDStreamInfo& h, CDVDCodecOptions& options)
 +{
-+  if (!Level(h)) return {};
++  if (!Level(h))
++  {
++    CLog::Log(LOGINFO,"AM9 MEMC rejected {}x{} rate={}/{} codec={} profile={} tag={:08x} stereo='{}' "
++              "extra={} avcC={} interlaced={} depth={} hdr={} rotation={} crypto={} external={} 2D={} 3D={}",
++              h.width,h.height,h.fpsrate,h.fpsscale,int(h.codec),int(h.profile),unsigned(h.codec_tag),
++              h.stereo_mode,h.extradata.GetSize(),h.extradata.GetSize()>0 && h.extradata.GetData()[0]==1,
++              bool(h.interlaced),int(h.bitdepth),int(h.hdrType),int(h.orientation),bool(h.cryptoSession),
++              bool(h.externalInterfaces),
++              CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt("videoplayer.am9memc2d"),
++              CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt("videoplayer.am9memc3d"));
++    return {};
++  }
 +  auto decoder=std::make_unique<Codec>(info);
 +  if (decoder->Open(h,options)) return decoder;
++  CLog::Log(LOGWARNING,"AM9 MEMC open failed stereo='{}' tag={:08x}",h.stereo_mode,unsigned(h.codec_tag));
 +  return {};
 +}
 +}
@@ -1350,12 +1367,15 @@ index 322c2a5..38ee7c8 100644
  #include "DVDDemuxers/DVDDemux.h"
  #include "DVDDemuxers/DVDDemuxCC.h"
  #include "DVDDemuxers/DVDDemuxFFmpeg.h"
-@@ -4992,7 +4993,14 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4992,7 +4993,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                     (double)DVD_TIME_BASE * hint.fpsscale /
                                                     (hint.fpsrate * (hint.interlaced ? 2 : 1)));
 
 -      m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode);
-+      if (AM9::Level(hint))
++      const int am9Level=AM9::Level(hint);
++      CLog::Log(LOGINFO,"AM9 display request level={} stereo='{}' source={}x{} fps={:.3f}",
++                am9Level,hint.stereo_mode,hint.width,hint.height,framerate);
++      if (am9Level)
 +      {
 +        std::string stereoMode;
 +        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::Target(framerate)), 3840,
