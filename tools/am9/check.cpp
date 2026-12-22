@@ -14,6 +14,15 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  for (int mode=0;mode<=4;++mode)
+  {
+    assert(AM9::AdlaMode(mode,1,23.976,true)==mode);
+    assert(AM9::AdlaMode(mode,2,23.976,false)==mode);
+    assert(AM9::AdlaMode(mode,2,23.976,true)==(mode?3:0));
+    assert(AM9::AdlaMode(mode,2,30,true)==0);
+  }
+  assert(AM9::AdlaAspect(3840,540,2)==AM9::AdlaAspect(3840,1080,2));
+  assert(AM9::AdlaAspect(3840,540,2)==AM9::AdlaAspect(1920,1080,1));
   for (int h:{1080,2160})
     for (bool reverse:{false,true})
     {

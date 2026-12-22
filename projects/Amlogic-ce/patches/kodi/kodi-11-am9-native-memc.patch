@@ -197,7 +197,7 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..7c3c30d
+index 0000000..12cc225
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 @@ -0,0 +1,175 @@
@@ -326,7 +326,7 @@ index 0000000..7c3c30d
 +    job.pixels=std::make_shared<std::vector<float>>(plane*2*eyes);
 +    const bool reuse=previous && previousId==idA && previous->size()==job.pixels->size();
 +    const int w=width/eyes;
-+    const float ratio=float(w)/(2.f*h);
++    const float ratio=AdlaAspect(width,h,eyes);
 +    const float fitX=std::min(1.f,ratio),fitY=std::min(1.f,1.f/ratio);
 +    // Spread four 2x2 samples across each footprint instead of letting
 +    // high-frequency detail alias into apparent motion in the NPU input.
@@ -378,10 +378,10 @@ index 0000000..7c3c30d
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..1420c14
+index 0000000..f856eaf
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,555 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -411,7 +411,9 @@ index 0000000..1420c14
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{};
 +  bool dmaEnabled{};
-+  unsigned dmaCount{};
++  unsigned dmaCount{}, mvcPackets{};
++  std::chrono::steady_clock::time_point mvcStart{};
++  bool mvcTimeout{};
 +  MVC stereo;
 +  AM9FrameInfo pair;
 +  std::unique_ptr<Adla> adla;
@@ -498,10 +500,22 @@ index 0000000..1420c14
 +  VCReturn Capture()
 +  {
 +    if (vpu->AM9OpenFailed()) return Fallback(-ENODEV);
++    if (mvcTimeout) return Fallback(-ETIMEDOUT);
 +    if (!submitted || !vpu->AM9Started()) return drain ? VC_EOF : VC_BUFFER;
 +    VideoPicture raw;
 +    const auto start=std::chrono::steady_clock::now();
 +    const auto ret=vpu->GetPicture(&raw);
++    if (mvc && !frames && ret!=VC_PICTURE && mvcPackets)
++    {
++      const auto elapsed=std::chrono::steady_clock::now()-mvcStart;
++      if (elapsed>=std::chrono::seconds(3) || ret==VC_EOF)
++      {
++        CLog::Log(LOGWARNING,"AM9 VPU MVC no first picture packets={} state={}",mvcPackets,int(ret));
++        return Fallback(-ETIMEDOUT);
++      }
++      // Preserve the keyframe in VideoPlayer's 90-packet replay queue.
++      if (ret==VC_BUFFER && mvcPackets>=72) return VC_NONE;
++    }
 +    if (ret==VC_ERROR || ret==VC_REOPEN || (ret==VC_FLUSHED && !frames))
 +      return Fallback(-EIO);
 +    if (ret!=VC_PICTURE) return ret;
@@ -586,6 +600,8 @@ index 0000000..1420c14
 +      ended=true;
 +    }
 +    if (stereo.ready.empty()) return ended ? VC_EOF : VC_BUFFER;
++    if (!frames) CLog::Log(LOGINFO,"AM9 MEMC MVC software first pair");
++    ++frames;
 +    const auto ret=Pair(b,stereo.ready.front());
 +    stereo.Pop();
 +    return ret;
@@ -645,7 +661,13 @@ index 0000000..1420c14
 +        CLog::Log(LOGINFO,"AM9 ADLA unavailable deviceRW={} library={} model={} disabled={}",
 +                  device,library,model,disabled);
 +      if (device && library && model && !disabled)
++      {
++        const int requested=mode;
++        mode=AdlaMode(requested,eyes,fps,settings->GetBool("videoplayer.am9adaptive"));
++        if (eyes==2)
++          CLog::Log(LOGINFO,"AM9 RIFE stereo requested={} effective={} fps={:.3f}",requested,mode,fps);
 +        adla=std::make_unique<Adla>(mode);
++      }
 +      CLog::Log(LOGINFO,"AM9 RIFE backend={} mode={}",adla?"ADLA + GLES":"GLES",mode);
 +    }
 +    CLog::Log(LOGINFO,"AM9 VPU selection {}x{} codec={} profile={} mvc={} amcodec={} forcedSW={} retry={} even={}",
@@ -700,6 +722,9 @@ index 0000000..1420c14
 +    fields.clear();
 +    failed=drain=ended=pending=false;
 +    submitted=false;
++    mvcStart={};
++    mvcPackets=0;
++    mvcTimeout=false;
 +    if (vpu) vpu->Reset();
 +    else if (software) software->Reset();
 +    else stereo.Reset();
@@ -715,6 +740,7 @@ index 0000000..1420c14
 +      vpu.reset();
 +      failed=drain=ended=pending=false;
 +      softwareFailed=!Open(original,originalOptions);
++      CLog::Log(softwareFailed?LOGERROR:LOGINFO,"AM9 MEMC software reopen mvc={} success={}",mvc,!softwareFailed);
 +      if (!softwareFailed)
 +      {
 +        SetSpeed(speed);
@@ -739,6 +765,18 @@ index 0000000..1420c14
 +    {
 +      const bool accepted=vpu->AddData(packet);
 +      if (vpu->AM9OpenFailed()) return true; // keep the packet for VC_REOPEN
++      if (mvc && !frames && vpu->AM9Started())
++      {
++        const auto now=std::chrono::steady_clock::now();
++        if (mvcStart==std::chrono::steady_clock::time_point{}) mvcStart=now;
++        if (accepted && (++mvcPackets==1 || mvcPackets==24))
++          CLog::Log(LOGINFO,"AM9 VPU MVC packets={} lastBytes={}",mvcPackets,packet.iSize);
++        if (!accepted && now-mvcStart>=std::chrono::seconds(3))
++        {
++          mvcTimeout=true;
++          return true; // include the blocked packet in VideoPlayer's replay queue
++        }
++      }
 +      submitted|=accepted;
 +      return accepted;
 +    }
@@ -1201,10 +1239,10 @@ index 0000000..4573805
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..3f36fac
+index 0000000..bee93e4
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,92 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1216,6 +1254,20 @@ index 0000000..3f36fac
 +
 +namespace AM9
 +{
++inline int AdlaMode(int requested,int eyes,double fps,bool adaptive)
++{
++  if (!adaptive || eyes!=2 || requested==0) return requested;
++  // Sequential eyes share one source interval. Exact needs multiple inferences per eye.
++  return fps<=25.1 ? 3 : 0;
++}
++
++inline float AdlaAspect(int width,int height,int eyes)
++{
++  // Half TAB stores a 16:9 view in 1920x540. Restore its aspect before fitting.
++  const float ratio=float(width)/(2.f*eyes*height);
++  return eyes==2 && ratio>=1.6f ? ratio*0.5f : ratio;
++}
++
 +inline double Target(double fps)
 +{
 +  return std::abs(fps-23.976)<0.012 || std::abs(fps-29.97)<0.012 ? 60000.0/1001 : 60.0;
@@ -1284,7 +1336,7 @@ index 0000000..3f36fac
 +}
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index dabe064..3400961 100644
+index dabe064..de70528 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -2561,6 +2561,13 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
@@ -1360,6 +1412,35 @@ index dabe064..3400961 100644
      m_amlVideoFile = amlVideoFile;
    }
 
+@@ -3392,7 +3444,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+   if (m_drain)
+     queued_frames = m_amlVideoFile->IOControl(AMLVIDEO_IOC_GET_VFQ, &queued_frames) == 0 ? queued_frames : 0;
+
+-  if (m_buffer_level_ready && (buffer_level > m_minimum_buffer_level || (queued_frames > 0)) && (ret = DequeueBuffer()) == 0)
++  const bool captureMVC=m_am9Capture && am_private->video_format==VFORMAT_H264MVC;
++  // MVC uses the single-stream decoder. Its compressed buffer can be almost
++  // empty while decoded pairs are already available on nonblocking video10.
++  if ((captureMVC || (m_buffer_level_ready && (buffer_level > m_minimum_buffer_level || queued_frames>0))) &&
++      (ret = DequeueBuffer()) == 0)
+   {
+     pVideoPicture->iFlags = 0;
+
+@@ -3427,6 +3483,15 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+
+     return CDVDVideoCodec::VC_PICTURE;
+   }
++  else if (captureMVC && ret!=EAGAIN)
++  {
++    CLog::Log(LOGERROR,"AM9 VPU MVC dequeue error={}",ret);
++    return CDVDVideoCodec::VC_ERROR;
++  }
++  else if (captureMVC && m_drain && !queued_frames)
++    return CDVDVideoCodec::VC_EOF;
++  else if (captureMVC && !m_drain && buffer_level<85.0f && elapsed_since_last_frame<=std::chrono::seconds(m_decoder_timeout))
++    return CDVDVideoCodec::VC_BUFFER;
+   else if (m_drain && m_buffer_level_ready && (queued_frames == 0))
+     return CDVDVideoCodec::VC_EOF;
+   else if ((m_drain && m_buffer_level_ready) || (buffer_level > (streambuffer ? 100.0f : 10.0f)))
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 index 0bc9a7f..def61db 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
@@ -1841,7 +1922,7 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..ae30e4c
+index 0000000..b301fa3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 @@ -0,0 +1,930 @@
@@ -2688,7 +2769,7 @@ index 0000000..ae30e4c
 +      if(useExternal)
 +      {
 +        Timings::Scope motion(times,1);
-+        const float ratio=float(w)/(2.f*eyes*h);
++        const float ratio=AM9::AdlaAspect(w,h,eyes);
 +        net.fitX=std::min(1.f,ratio);
 +        net.fitY=std::min(1.f,1.f/ratio);
 +        for(int eye=0;eye<eyes;eye++)
@@ -3150,7 +3231,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..fe67dce 100644
+index 92b060b..5628fe8 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3227,7 +3308,7 @@ index 92b060b..fe67dce 100644
 +      m_am9->adaptive=settings->GetBool("videoplayer.am9adaptive");
 +      const int mode=settings->GetInt("videoplayer.am9rifemode");
 +      m_am9->lean=m_am9->adaptive && mode>=2;
-+      m_am9->projectionOnly=m_am9->lean && (mode==4 || mode==2);
++      m_am9->projectionOnly=m_am9->lean && (mode==4 || mode==2 || meta.views==2);
 +      m_am9->temporal=access("/storage/.config/am9-hd-temporal",F_OK)==0;
 +      m_am9->skipImport=access("/storage/.config/am9-dmabuf-no-egl",F_OK)==0;
 +      m_am9->neuralMode=mode>=3 ? 0 : std::clamp(mode,0,2);
