@@ -14,6 +14,17 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  Edge264MvcFrame partial{};
+  assert(AM9::ViewIndex(partial,0,false)==-1);
+  uint8_t sample=1;
+  for (auto& plane:partial.views[0].planes) plane=&sample;
+  for (bool reverse:{false,true})
+    for (int eye:{0,1})
+      assert(AM9::ViewIndex(partial,eye,reverse)==0);
+  for (auto& plane:partial.views[1].planes) plane=&sample;
+  for (bool reverse:{false,true})
+    for (int eye:{0,1})
+      assert(AM9::ViewIndex(partial,eye,reverse)==(eye^int(reverse)));
   for (int mode=0;mode<=4;++mode)
   {
     assert(AM9::AdlaMode(mode,1,23.976,true)==mode);

@@ -378,10 +378,10 @@ index 0000000..12cc225
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..f856eaf
+index 0000000..385d15f
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,591 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -391,6 +391,7 @@ index 0000000..f856eaf
 +#include "DVDVideoCodecFFmpeg.h"
 +#include "DVDVideoCodecAmlogic.h"
 +#include "AMLCodec.h"
++#include "platform/linux/SysfsPath.h"
 +#include <chrono>
 +#include <cerrno>
 +#include "utils/log.h"
@@ -414,6 +415,8 @@ index 0000000..f856eaf
 +  unsigned dmaCount{}, mvcPackets{};
 +  std::chrono::steady_clock::time_point mvcStart{};
 +  bool mvcTimeout{};
++  unsigned baseOnly{}, stereoPairs{}, invalidViews{};
++  double nextMVC{DVD_NOPTS_VALUE};
 +  MVC stereo;
 +  AM9FrameInfo pair;
 +  std::unique_ptr<Adla> adla;
@@ -459,7 +462,17 @@ index 0000000..f856eaf
 +    int w=frame.width_Y,h=frame.height_Y;
 +    if (w<32 || h<32 || w>1920 || h>1088 || frame.bit_depth_Y!=8 ||
 +        frame.bit_depth_C!=8 || frame.width_C*2!=w || frame.height_C*2!=h)
++    {
++      if (!invalidViews++)
++        CLog::Log(LOGERROR,"AM9 MEMC MVC invalid frame {}x{} depth={}/{}",w,h,frame.bit_depth_Y,frame.bit_depth_C);
 +      return VC_ERROR;
++    }
++    const int view[2]={ViewIndex(frame,0,reverse),ViewIndex(frame,1,reverse)};
++    if (view[0]<0)
++    {
++      if (!invalidViews++) CLog::Log(LOGWARNING,"AM9 MEMC MVC missing base view");
++      return VC_NONE;
++    }
 +    p.Reset();
 +    p.iWidth=2*w;
 +    p.iDisplayWidth=w;
@@ -470,10 +483,16 @@ index 0000000..f856eaf
 +    p.color_transfer=AVCOL_TRC_BT709;
 +    p.hdrTypeAlt=StreamHdrType::HDR_TYPE_NONE;
 +    p.pts=frame.views[0].pts==NO_TIME ? double(DVD_NOPTS_VALUE) : double(frame.views[0].pts);
-+    for (const auto& view:frame.views)
-+      for (auto plane:view.planes)
-+        if (!plane) return VC_NONE;
-+    if (!Allocate(p)) return VC_ERROR;
++    if (p.pts==DVD_NOPTS_VALUE && view[0]!=view[1] && frame.views[1].pts!=NO_TIME)
++      p.pts=double(frame.views[1].pts);
++    if (nextMVC!=DVD_NOPTS_VALUE && (p.pts==DVD_NOPTS_VALUE || p.pts<=nextMVC-source*0.75))
++      p.pts=nextMVC;
++    if (p.pts!=DVD_NOPTS_VALUE) nextMVC=p.pts+source;
++    if (!Allocate(p))
++    {
++      CLog::Log(LOGERROR,"AM9 MEMC MVC buffer allocation failed {}x{}",2*w,h);
++      return VC_ERROR;
++    }
 +    Image dst;
 +    if (!Map(p,dst)) return VC_ERROR;
 +    p.videoBuffer->SyncStart();
@@ -484,9 +503,15 @@ index 0000000..f856eaf
 +      for (int y=0;y<(c?h/2:h);++y)
 +        for (int e=0;e<2;++e)
 +          std::memcpy(dst.plane[c]+y*dst.stride[c]+e*len,
-+                      frame.views[e^int(reverse)].planes[c]+y*pitch,len);
++                      frame.views[view[e]].planes[c]+y*pitch,len);
 +    }
 +    p.videoBuffer->SyncEnd();
++    if (view[0]==view[1]) ++baseOnly;
++    else ++stereoPairs;
++    if (baseOnly+stereoPairs==1 || (stereoPairs==1 && view[0]!=view[1]) ||
++        (baseOnly+stereoPairs)%120==0)
++      CLog::Log(LOGINFO,"AM9 MEMC MVC packed {}x{} stereo={} baseOnly={} pts={:.0f}",
++                2*w,h,stereoPairs,baseOnly,p.pts);
 +    return VC_PICTURE;
 +  }
 +
@@ -511,6 +536,12 @@ index 0000000..f856eaf
 +      if (elapsed>=std::chrono::seconds(3) || ret==VC_EOF)
 +      {
 +        CLog::Log(LOGWARNING,"AM9 VPU MVC no first picture packets={} state={}",mvcPackets,int(ret));
++        for (const char* path : {"/sys/class/vfm/map","/sys/class/vdec/vdec_status"})
++        {
++          auto value=CSysfsPath(path).Get<std::string>().value_or("unavailable");
++          for (auto& ch:value) if (ch=='\n') ch=' ';
++          CLog::Log(LOGWARNING,"AM9 VPU MVC {} {}",path,value.substr(0,600));
++        }
 +        return Fallback(-ETIMEDOUT);
 +      }
 +      // Preserve the keyframe in VideoPlayer's 90-packet replay queue.
@@ -600,8 +631,7 @@ index 0000000..f856eaf
 +      ended=true;
 +    }
 +    if (stereo.ready.empty()) return ended ? VC_EOF : VC_BUFFER;
-+    if (!frames) CLog::Log(LOGINFO,"AM9 MEMC MVC software first pair");
-+    ++frames;
++
 +    const auto ret=Pair(b,stereo.ready.front());
 +    stereo.Pop();
 +    return ret;
@@ -722,6 +752,7 @@ index 0000000..f856eaf
 +    fields.clear();
 +    failed=drain=ended=pending=false;
 +    submitted=false;
++    nextMVC=DVD_NOPTS_VALUE;
 +    mvcStart={};
 +    mvcPackets=0;
 +    mvcTimeout=false;
@@ -782,9 +813,12 @@ index 0000000..f856eaf
 +    }
 +    if (software) return software->AddData(packet);
 +    if (ended) Reset();
++    if (nextMVC==DVD_NOPTS_VALUE && packet.iSize>0)
++      nextMVC=packet.pts!=DVD_NOPTS_VALUE ? packet.pts : packet.dts;
 +    if (packet.iSize>0)
 +      failed=!stereo.Feed(packet.pData,packet.iSize,
 +                         packet.pts==DVD_NOPTS_VALUE?NO_TIME:std::llround(packet.pts));
++    if (failed) CLog::Log(LOGERROR,"AM9 MEMC MVC feed failed size={} pts={:.0f}",packet.iSize,packet.pts);
 +    return true;
 +  }
 +
@@ -890,6 +924,8 @@ index 0000000..f856eaf
 +    out->am9.cut=cut;
 +    out->am9.streamId=streamId;
 +    out->am9.outputId=++outputId;
++    if (mvc && outputId<=2)
++      CLog::Log(LOGINFO,"AM9 MEMC MVC output={} pts={:.0f} delta={:.0f} cut={}",outputId,next,b.pts-a.pts,cut);
 +    out->am9.targetFps=double(DVD_TIME_BASE)/interval;
 +    out->am9.phase=cut ? 0.0f : static_cast<float>(std::clamp((next-a.pts)/(b.pts-a.pts),0.0,1.0));
 +    if(!cut && out->am9.phase>.025f)
@@ -1068,10 +1104,10 @@ index 0000000..2b9c0e4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
 new file mode 100644
-index 0000000..4573805
+index 0000000..e09348d
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,175 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "edge264/edge264mvc.h"
@@ -1082,6 +1118,16 @@ index 0000000..4573805
 +
 +namespace AM9
 +{
++inline int ViewIndex(const Edge264MvcFrame& frame,int eye,bool reverse)
++{
++  const auto complete=[&](int i){
++    const auto& p=frame.views[i].planes;
++    return p[0] && p[1] && p[2];
++  };
++  if (!complete(0)) return -1;
++  return complete(1) ? eye^int(reverse) : 0;
++}
++
 +// Kodi's Matroska demuxer appends the mvcC record to avcC. Keep the
 +// dependent parameter sets, including after a flush at a seek.
 +class MVC
@@ -1336,7 +1382,7 @@ index 0000000..bee93e4
 +}
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index dabe064..de70528 100644
+index dabe064..6357e6b 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -2561,6 +2561,13 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
@@ -1353,7 +1399,27 @@ index dabe064..de70528 100644
    if (m_hevcMvPairDoubleWrite)
    {
      config_data += StringUtils::Format("{}hevc_mv_pair:{};hevc_double_write_mode:{}",
-@@ -2631,6 +2638,41 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
+@@ -2589,12 +2596,18 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
+   if (am_private->vcodec.dec_mode == STREAM_TYPE_SINGLE)
+   {
+     m_defaultVfmMap = GetVfmMap("default");
+-    SetVfmMap("default", "decoder amlvideo deinterlace amvideo");
++    const bool mvcCapture=m_am9Capture && am_private->video_format==VFORMAT_H264MVC;
++    SetVfmMap("default",mvcCapture ? "decoder.h264mvc amlvideo amvideo" :
++                                    "decoder amlvideo deinterlace amvideo");
++    if (mvcCapture)
++      CLog::Log(LOGINFO,"AM9 VPU MVC route={}",GetVfmMap("default"));
+   }
+
+   int ret = m_dll->codec_init(&am_private->vcodec);
+   if (ret != CODEC_ERROR_NONE)
+   {
++    if (m_am9Capture && am_private->video_format==VFORMAT_H264MVC && !m_defaultVfmMap.empty())
++      SetVfmMap("default",m_defaultVfmMap);
+     CLog::Log(LOGDEBUG, "CAMLCodec::OpenDecoder codec init failed, ret=0x{:x}", -ret);
+     return false;
+   }
+@@ -2631,6 +2644,41 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
    return true;
  }
 
@@ -1395,7 +1461,7 @@ index dabe064..de70528 100644
  bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
  {
    PosixFilePtr amlVideoFile = std::make_shared<PosixFile>();
-@@ -2642,6 +2684,16 @@ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
+@@ -2642,6 +2690,16 @@ bool CAMLCodec::OpenAmlVideo(const CDVDStreamInfo &hints)
 
    {
      std::lock_guard<std::mutex> lock(m_amlVideoFileMutex);
@@ -1412,7 +1478,7 @@ index dabe064..de70528 100644
      m_amlVideoFile = amlVideoFile;
    }
 
-@@ -3392,7 +3444,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+@@ -3392,7 +3450,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
    if (m_drain)
      queued_frames = m_amlVideoFile->IOControl(AMLVIDEO_IOC_GET_VFQ, &queued_frames) == 0 ? queued_frames : 0;
 
@@ -1425,7 +1491,7 @@ index dabe064..de70528 100644
    {
      pVideoPicture->iFlags = 0;
 
-@@ -3427,6 +3483,15 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+@@ -3427,6 +3489,15 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
 
      return CDVDVideoCodec::VC_PICTURE;
    }
@@ -1922,10 +1988,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..b301fa3
+index 0000000..6bee94a
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,950 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -2027,7 +2093,7 @@ index 0000000..b301fa3
 +  Pass stabilize,guide;
 +  Tex coarse[2];
 +  const FlowHalf* adlaData{};
-+  bool lean{},projectionOnly{},temporal{};
++  bool lean{},projectionOnly{},temporal{},stereoRefine{};
 +  uint64_t historyEnd[2]{};
 +  unsigned historyPairs{};
 +  int adlaWidth{128};
@@ -2491,6 +2557,25 @@ index 0000000..b301fa3
 +   }
 +   result=vec4(v,mask,1.);return;
 + }
++ if(exact==6){
++   // Correct small midpoint errors in source pixels once per pair, per eye.
++   // Reject corrections that increase the luma residual at a motion edge.
++   vec2 v=seed;
++   if(mask>.12 && mask<.88){
++     vec2 a0=p-.5*seed*px, b0=p+.5*seed*px;
++     float residual=texture(a,clamp(a0,lo,hi)).r-texture(b,clamp(b0,lo,hi)).r;
++     if(abs(residual)>.008 && abs(residual)<.18){
++       vec2 gx=vec2(px.x,0),gy=vec2(0,px.y);
++       vec2 grad=.5*vec2(texture(a,clamp(a0+gx,lo,hi)).r-texture(a,clamp(a0-gx,lo,hi)).r,
++                         texture(a,clamp(a0+gy,lo,hi)).r-texture(a,clamp(a0-gy,lo,hi)).r);
++       vec2 trial=seed+clamp(residual*grad/(dot(grad,grad)+.0016),vec2(-1.5),vec2(1.5));
++       float before=abs(residual)+diff(vec2(-2,1),seed)+diff(vec2(2,-1),seed);
++       float after=diff(vec2(0),trial)+diff(vec2(-2,1),trial)+diff(vec2(2,-1),trial);
++       v=mix(seed,trial,.8*smoothstep(.005,.05,before-after));
++     }
++   }
++   result=vec4(v,mask,1.);return;
++ }
 + if(exact==4){result=vec4(seed,mask,1.);return;}
 + if(exact==3){
 +   // A bounded source check. Keep large neural motions on occlusions.
@@ -2566,6 +2651,7 @@ index 0000000..b301fa3
 +    const bool compact=lean && adlaWidth>=192;
 +    const bool hd=adlaWidth==256 && !externalExact && !compact;
 +    const bool enhanced=temporal && compact && projectionOnly && adlaWidth==256 && !externalExact;
++    const bool stereo=stereoRefine && compact && views==2 && adlaWidth==192 && !externalExact;
 +    const bool continuous=enhanced && historyEnd[eye] && historyEnd[eye]==keys[i];
 +    historyEnd[eye]=0;
 +    if(continuous)std::swap(coarse[eye],trajectory[eye]);
@@ -2581,7 +2667,7 @@ index 0000000..b301fa3
 +    stabilize.Bind("history",3,continuous?coarse[eye]:external[eye]);
 +    glUniform1i(stabilize.Loc("continuous"),continuous);
 +    glUniform1f(stabilize.Loc("time"),externalExact?phase:.5f);
-+    glUniform1i(stabilize.Loc("exact"),enhanced?5:compact?(projectionOnly?4:3):hd?2:externalExact?1:0);
++    glUniform1i(stabilize.Loc("exact"),stereo?6:enhanced?5:compact?(projectionOnly?4:3):hd?2:externalExact?1:0);
 +    glUniform1i(stabilize.Loc("eye"),eye);
 +    glUniform1i(stabilize.Loc("eyes"),views);
 +    glUniform2f(stabilize.Loc("grid"),t.w,t.h);
@@ -3231,7 +3317,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..5628fe8 100644
+index 92b060b..9a46529 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3280,7 +3366,7 @@ index 92b060b..5628fe8 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,209 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,216 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -3309,6 +3395,8 @@ index 92b060b..5628fe8 100644
 +      const int mode=settings->GetInt("videoplayer.am9rifemode");
 +      m_am9->lean=m_am9->adaptive && mode>=2;
 +      m_am9->projectionOnly=m_am9->lean && (mode==4 || mode==2 || meta.views==2);
++      m_am9->stereoRefine=meta.views==2 && m_am9->lean &&
++                           access("/storage/.config/am9-no-stereo-refine",F_OK)!=0;
 +      m_am9->temporal=access("/storage/.config/am9-hd-temporal",F_OK)==0;
 +      m_am9->skipImport=access("/storage/.config/am9-dmabuf-no-egl",F_OK)==0;
 +      m_am9->neuralMode=mode>=3 ? 0 : std::clamp(mode,0,2);
@@ -3374,7 +3462,7 @@ index 92b060b..5628fe8 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.stereoRefine && aw==192 && !g.externalExact?"stereo-v1":g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=meta.outputId<g.lastId || meta.outputId-g.lastId>30;
@@ -3422,6 +3510,11 @@ index 92b060b..5628fe8 100644
 +                        t[0].CPU(),t[1].CPU(),t[2].CPU(),t[0].GPUms(),t[1].GPUms(),t[2].GPUms(),
 +                        t[0].valid,t[1].valid,t[2].valid,g.times.supported,g.lean,g.projectionOnly);
 +              for(auto& sample:t)sample.Reset();
++              if(g.stereoRefine && g.used>g.missed*4 && g.total/seconds<.95*meta.targetFps)
++              {
++                g.stereoRefine=false;
++                CLog::Log(LOGINFO,"AM9 GLES stereo refinement disabled for cadence");
++              }
 +              if(g.lean && !g.projectionOnly && g.used>g.missed*4 &&
 +                 AM9::GPU::NextLevel(2,meta.targetFps,display,seconds,produced,g.total)==1)
 +              {
@@ -3491,7 +3584,7 @@ index 92b060b..5628fe8 100644
    {
      return false;
    }
-@@ -1201,7 +1414,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1421,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -3501,7 +3594,7 @@ index 92b060b..5628fe8 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1539,31 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1546,31 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 
