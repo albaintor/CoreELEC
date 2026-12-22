@@ -62,7 +62,7 @@ static void stretchblt_noalpha(struct ge2d_context_s *ctx,int sx,int sy,int sw,i
 {
  struct config_para_ex_s *c=ctx->cfg;
  int stride=c->dst_para.width;
- assert(!sx && !sy && !y && sw<=1920 && sh<=1088 && x+w<=stride);
+ assert(!sx && !sy && !y && sw<=1920 && sh<=2160 && x+w<=stride);
  int value=c->src_planes[0].addr+(c->dst_para.format&127);
  for(int j=0;j<h;++j) memset((u8*)c->dst_planes[0].addr+j*stride+x,value,w);
 }
@@ -112,22 +112,23 @@ int main(void)
  authorized=0;
  assert(am9_enable(&fh,false)==-EPERM);
  authorized=1;
- const int dims[][4]={{1920,1080,1920,1080},{1808,1088,1800,1080},
+ const int dims[][4]={{1920,2160,1920,2160},{1920,1080,1920,1080},{1808,1088,1800,1080},
                          {1800,1080,1800,1080},{1808,1088,1808,1088},{1920,1088,1920,1080}};
  for(unsigned k=0;k<sizeof(dims)/sizeof(*dims);k++)
  for(int views=1;views<=2;views++)for(int swap=0;swap<2;swap++){
    int w=dims[k][0],h=dims[k][1],vw=dims[k][2],vh=dims[k][3];
+   if(h>1088 && views==2)continue;
    assert(am9_enable(&fh,swap)==0);
    struct am9_capture *a=fh.am9;
    struct vframe_s v={.width=w,.height=h,.plane_num=views==2?3:2,
       .type=views==2?VIDTYPE_MVC:VIDTYPE_VIU_NV21,.canvas0Addr=U32_MAX,.canvas1Addr=U32_MAX};
    for(int i=0;i<3;i++){
-     v.canvas0_config[i]=(struct canvas_s){.addr=10,.width=1920,.height=1088};
+     v.canvas0_config[i]=(struct canvas_s){.addr=10,.width=1920,.height=2160};
      v.canvas1_config[i]=v.canvas0_config[i];v.canvas1_config[i].addr=20;
    }
    v.mem_sec=1;assert(am9_capture_frame(a,&v)==-EPERM);v.mem_sec=0;
    v.flag=VFRAME_FLAG_VIDEO_SECURE;assert(am9_capture_frame(a,&v)==-EPERM);v.flag=0;
-   v.height=1090;assert(am9_capture_frame(a,&v)==-ERANGE);v.height=h;
+   v.height=views==2?1090:2162;assert(am9_capture_frame(a,&v)==-ERANGE);v.height=h;
    v.type|=VIDTYPE_COMPRESS;assert(am9_capture_frame(a,&v)==-EOPNOTSUPP);v.type&=~VIDTYPE_COMPRESS;
    a->status=am9_capture_frame(a,&v);assert(!a->status);
    struct am9_request r={1,vw,vh,views,(uintptr_t)dst};

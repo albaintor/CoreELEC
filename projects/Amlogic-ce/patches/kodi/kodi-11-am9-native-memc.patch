@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..1508a90 100644
+index a3b7215..b32ca7f 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,75 @@ msgstr ""
+@@ -26264,3 +26264,95 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -12,7 +12,7 @@ index a3b7215..1508a90 100644
 +msgstr ""
 +
 +msgctxt "#39852"
-+msgid "AM9 MEMC 3D (SBS / MVC)"
++msgid "AM9 MEMC 3D (SBS / Top-Bottom / MVC)"
 +msgstr ""
 +
 +msgctxt "#39853"
@@ -28,7 +28,7 @@ index a3b7215..1508a90 100644
 +msgstr ""
 +
 +msgctxt "#39856"
-+msgid "Experimental GPU interpolation with Amlogic hardware decoding and software fallback for progressive SDR video. Takes effect on the next playback. Use manual SBS on the projector for 3D."
++msgid "Experimental GPU interpolation with Amlogic hardware decoding and software fallback for progressive SDR video. Takes effect on the next playback. Match the manual 3D mode on the projector to the AM9 output."
 +msgstr ""
 +
 +msgctxt "#39857"
@@ -75,14 +75,34 @@ index a3b7215..1508a90 100644
 +msgid "192 x 96 - Midpoint (ADLA) / 128 x 64 (GLES)"
 +msgstr ""
 +
++msgctxt "#39869"
++msgid "AM9 MEMC 3D output"
++msgstr ""
++
++msgctxt "#39870"
++msgid "Applies on the next playback. Auto keeps Top/Bottom sources vertical and outputs MVC and SBS horizontally. Select the same layout on the projector."
++msgstr ""
++
++msgctxt "#39871"
++msgid "Auto (MVC to SBS)"
++msgstr ""
++
++msgctxt "#39872"
++msgid "Side by Side (SBS)"
++msgstr ""
++
++msgctxt "#39873"
++msgid "Top/Bottom (TAB)"
++msgstr ""
++
 +msgctxt "#39868"
 +msgid "Ultimate HD - 256 x 128 Midpoint (ADLA) / 128 x 64 (GLES)"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..4aa7181 100755
+index 62710ba..31a6b8c 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,58 @@
+@@ -47,6 +47,70 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -110,6 +130,18 @@ index 62710ba..4aa7181 100755
 +              <option label="39854">2</option>
 +              <option label="39855">3</option>
 +              <option label="39857">4</option>
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
++        <setting id="videoplayer.am9layout" type="integer" label="39869" help="39870">
++          <level>1</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="39871">0</option>
++              <option label="39872">1</option>
++              <option label="39873">2</option>
 +            </options>
 +          </constraints>
 +          <control type="list" format="string" />
@@ -346,10 +378,10 @@ index 0000000..7c3c30d
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..5c6b925
+index 0000000..1420c14
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,517 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -374,6 +406,7 @@ index 0000000..5c6b925
 +  std::unique_ptr<CDVDVideoCodecAmlogic> vpu;
 +  CDVDStreamInfo original;
 +  CDVDCodecOptions originalOptions;
++  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{};
 +  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{};
@@ -491,7 +524,7 @@ index 0000000..5c6b925
 +      if(fd>=0)
 +      {
 +        if(pitch==((uint32_t(w)+15u)&~15u) && rows>=uint32_t(h) &&
-+           rows<=1088 && !(rows&1))
++           rows<=(tab?2160u:1088u) && !(rows&1))
 +        {
 +          auto lease=std::make_shared<DmaLease>(fd,pitch,rows);
 +          if(auto* buf=lease->Get())
@@ -583,14 +616,21 @@ index 0000000..5c6b925
 +    const double fps=double(h.fpsrate)/h.fpsscale;
 +    interval=DVD_TIME_BASE/Target(fps);
 +    source=DVD_TIME_BASE/fps;
-+    mvc=h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
-+        h.codec_tag==MKTAG('M','V','C','1');
++    mvc=IsMVC(h);
++    tab=IsTAB(h);
++    bottomFirst=h.stereo_mode=="bottom_top";
++    swapEyes=h.stereo_mode=="right_left" && !mvc;
 +    inputWidth=h.width;
 +    inputHeight=h.height;
-+    eyes=mvc || h.stereo_mode=="left_right" || h.stereo_mode=="right_left" ? 2 : 1;
++    eyes=mvc || tab || h.stereo_mode=="left_right" || h.stereo_mode=="right_left" ? 2 : 1;
 +    const bool forced=(h.codecOptions & CODEC_FORCE_SOFTWARE)!=0;
 +    const bool even=h.width%2==0 && h.height%2==0;
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++    const int layout=settings->GetInt("videoplayer.am9layout");
++    topBottom=eyes==2 && (layout==2 || (layout==0 && tab));
++    if (eyes==2)
++      CLog::Log(LOGINFO,"AM9 MEMC 3D source={} packing={} output={}",h.stereo_mode,
++                mvc?(AnnexMVC(h)?"AnnexB":"avcC"):(tab?"TAB":"SBS"),topBottom?"TAB":"SBS");
 +    adla.reset();
 +    dmaEnabled=access("/storage/.config/am9-dmabuf",F_OK)==0;
 +    dmaCount=0;
@@ -614,7 +654,8 @@ index 0000000..5c6b925
 +    if (!retrySoftware && !forced && even)
 +    {
 +      auto hints=h;
-+      if (mvc) hints.codec_tag=MKTAG('M','V','C','1');
++      if (tab) hints.stereo_mode.clear();
++      if (mvc) hints.codec_tag=AnnexMVC(h)?MKTAG('A','M','V','C'):MKTAG('M','V','C','1');
 +      auto hw=std::make_unique<CDVDVideoCodecAmlogic>(m_processInfo);
 +      auto opts=options;
 +      if (hw->Open(hints,opts))
@@ -633,7 +674,7 @@ index 0000000..5c6b925
 +    if (!vpu && mvc)
 +    {
 +      if (h.codec!=AV_CODEC_ID_H264 ||
-+          !stereo.Open(h.extradata.GetData(),h.extradata.GetSize())) return false;
++          !stereo.Open(h.extradata.GetData(),h.extradata.GetSize(),AnnexMVC(h))) return false;
 +      reverse=h.stereo_mode=="block_rl";
 +      eyes=2;
 +    }
@@ -646,7 +687,7 @@ index 0000000..5c6b925
 +      if (h.stereo_mode=="left_right" || h.stereo_mode=="right_left") eyes=2;
 +    }
 +    m_processInfo.SetVideoDecoderName(GetName(),vpu!=nullptr);
-+    m_processInfo.SetVideoDimensions(mvc?2*h.width:h.width,h.height);
++    m_processInfo.SetVideoDimensions((mvc || tab)?2*h.width:h.width,tab?h.height/2:h.height);
 +    m_processInfo.SetVideoInterlaced(false);
 +    CLog::Log(LOGINFO,"AM9 MEMC GLES {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,Target(fps));
 +    return true;
@@ -726,8 +767,30 @@ index 0000000..5c6b925
 +        return VC_PICTURE;
 +      }
 +      if (ret!=VC_PICTURE) return ret;
++      if (tab && b.videoBuffer && !(b.iFlags&(DVP_FLAG_DROPPED|DVP_FLAG_INTERLACED)))
++      {
++        if (b.videoBuffer->GetFormat()!=AV_PIX_FMT_YUV420P ||
++            int(b.iWidth)!=inputWidth || int(b.iHeight)!=inputHeight) return VC_ERROR;
++        VideoPicture packed;
++        packed.SetParams(b);
++        packed.iWidth*=2;
++        packed.iHeight/=2;
++        packed.qp_table=nullptr;
++        Image src,dst;
++        if (!Allocate(packed) || !Map(b,src) || !Map(packed,dst)) return VC_ERROR;
++        b.videoBuffer->SyncStart();
++        packed.videoBuffer->SyncStart();
++        const bool ok=PackTAB(src,dst,inputWidth,inputHeight,bottomFirst);
++        packed.videoBuffer->SyncEnd();
++        b.videoBuffer->SyncEnd();
++        if (!ok) return VC_ERROR;
++        b.CopyRef(packed);
++      }
 +      if (eyes==2)
 +      {
++        b.am9.topBottom=topBottom;
++        b.am9.swapEyes=swapEyes;
++        b.am9.views=2;
 +        b.stereoMode.clear();
 +        b.iDisplayWidth=b.iHeight*16/9;
 +        b.iDisplayHeight=b.iHeight;
@@ -777,6 +840,8 @@ index 0000000..5c6b925
 +      pair.future=std::shared_ptr<CVideoBuffer>(b.videoBuffer,[](CVideoBuffer* p){p->Release();});
 +      pair.currentId=currentId;
 +      pair.views=eyes;
++      pair.topBottom=topBottom;
++      pair.swapEyes=swapEyes;
 +      pair.quality=level;
 +      pending=true;
 +    }
@@ -836,10 +901,10 @@ index 0000000..5c6b925
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
 new file mode 100644
-index 0000000..785b338
+index 0000000..d07802a
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,52 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "DVDVideoCodec.h"
@@ -851,26 +916,43 @@ index 0000000..785b338
 +
 +namespace AM9
 +{
++inline bool IsMVC(const CDVDStreamInfo& h)
++{
++  return h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
++         h.codec_tag==MKTAG('A','M','V','C') || h.codec_tag==MKTAG('M','V','C','1');
++}
++inline bool IsTAB(const CDVDStreamInfo& h)
++{
++  return h.stereo_mode=="top_bottom" || h.stereo_mode=="bottom_top";
++}
++inline bool AnnexMVC(const CDVDStreamInfo& h)
++{
++  if (h.codec_tag==MKTAG('A','M','V','C')) return true;
++  const auto* p=h.extradata.GetData();
++  const auto n=h.extradata.GetSize();
++  return p && n>=4 && !p[0] && !p[1] && (p[2]==1 || (!p[2] && p[3]==1));
++}
 +inline int Level(const CDVDStreamInfo& h)
 +{
 +  if (h.cryptoSession || h.externalInterfaces || h.interlaced || h.fpsscale<=0 ||
 +      h.fpsrate<=0 || h.bitdepth>8 || h.hdrType!=StreamHdrType::HDR_TYPE_NONE ||
-+      h.width<32 || h.height<32 || h.height>1088 || h.orientation!=0 ||
++      h.width<32 || h.height<32 || h.height>(IsTAB(h)?2160:1088) || h.orientation!=0 ||
 +      (h.codec!=AV_CODEC_ID_H264 && h.codec!=AV_CODEC_ID_HEVC &&
 +       h.codec!=AV_CODEC_ID_MPEG2VIDEO))
 +    return 0;
 +  const double fps=double(h.fpsrate)/h.fpsscale;
 +  if (fps<23 || fps>30.1) return 0;
 +  bool packed=h.stereo_mode=="left_right" || h.stereo_mode=="right_left";
-+  bool mvc=h.stereo_mode=="block_lr" || h.stereo_mode=="block_rl" ||
-+           h.codec_tag==MKTAG('M','V','C','1');
++  const bool mvc=IsMVC(h), tab=IsTAB(h);
++  if (tab && (mvc || h.width%2 || h.height%4 || h.height<64)) return 0;
 +  if (h.width>(packed?3840:1920) ||
-+      (!mvc && !packed && !h.stereo_mode.empty() && h.stereo_mode!="mono"))
++      (!mvc && !tab && !packed && !h.stereo_mode.empty() && h.stereo_mode!="mono"))
 +    return 0;
-+  if (mvc && (h.codec!=AV_CODEC_ID_H264 || h.extradata.GetSize()<7 || h.extradata.GetData()[0]!=1))
++  if (mvc && (h.codec!=AV_CODEC_ID_H264 ||
++              (!AnnexMVC(h) && (h.extradata.GetSize()<7 || h.extradata.GetData()[0]!=1))))
 +    return 0;
 +  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
-+  const int level=settings->GetInt(mvc || packed ? "videoplayer.am9memc3d" : "videoplayer.am9memc2d");
++  const int level=settings->GetInt(mvc || tab || packed ? "videoplayer.am9memc3d" : "videoplayer.am9memc2d");
 +  return level>=1 && level<=4 ? level : 0;
 +}
 +std::unique_ptr<CDVDVideoCodec> Create(CProcessInfo&, CDVDStreamInfo&, CDVDCodecOptions&);
@@ -948,10 +1030,10 @@ index 0000000..2b9c0e4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
 new file mode 100644
-index 0000000..c43b062
+index 0000000..4573805
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,165 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "edge264/edge264mvc.h"
@@ -976,6 +1058,23 @@ index 0000000..c43b062
 +    unsigned v=0;
 +    while (n--) v=(v<<8)|*p++;
 +    return v;
++  }
++  template<class Emit>
++  static bool Annex(const uint8_t* p,size_t n,Emit emit)
++  {
++    size_t start=0,zeros=0;
++    for (size_t i=0;i<n;++i)
++    {
++      if (!p[i]) { ++zeros; continue; }
++      if (p[i]==1 && zeros>=2)
++      {
++        if (start && (i-zeros<=start || !emit(p+start,i-zeros-start))) return false;
++        start=i+1;
++      }
++      else if (!start) return false;
++      zeros=0;
++    }
++    return start && n-zeros>start && emit(p+start,n-zeros-start);
 +  }
 +  bool Config(const uint8_t* p, size_t n)
 +  {
@@ -1036,15 +1135,28 @@ index 0000000..c43b062
 +      edge264mvc_close(&decoder);
 +    }
 +  }
-+  bool Open(const uint8_t* p,size_t n)
++  bool Open(const uint8_t* p,size_t n,bool annex=false)
 +  {
-+    if (!p || n<7 || n>1048576 || !Config(p,n)) return false;
-+    length=(p[4]&3)+1;
-+    const uint8_t tag[]={'m','v','c','C'};
-+    auto* ext=std::search(p+6,p+n,tag,tag+4);
-+    if (ext!=p+n && !Config(ext+4,p+n-ext-4)) return false;
-+    if (std::none_of(headers.begin(),headers.end(),[](auto& h){return (h[0]&31)==15;}))
-+      return false;
++    if ((!p && n) || n>1048576) return false;
++    if (annex)
++    {
++      length=0;
++      if (n && !Annex(p,n,[&](const uint8_t* unit,size_t size){
++        const int type=unit[0]&31;
++        if (type==7 || type==8 || type==15) headers.emplace_back(unit,unit+size);
++        return headers.size()<=512;
++      })) return false;
++    }
++    else
++    {
++      if (!p || n<7 || !Config(p,n)) return false;
++      length=(p[4]&3)+1;
++      const uint8_t tag[]={'m','v','c','C'};
++      auto* ext=std::search(p+6,p+n,tag,tag+4);
++      if (ext!=p+n && !Config(ext+4,p+n-ext-4)) return false;
++      if (std::none_of(headers.begin(),headers.end(),[](auto& h){return (h[0]&31)==15;}))
++        return false;
++    }
 +    Edge264MvcSettings cfg{};
 +    edge264mvc_default_settings(&cfg);
 +    cfg.n_threads=3;
@@ -1064,12 +1176,14 @@ index 0000000..c43b062
 +  }
 +  bool Feed(const uint8_t* p,size_t n,int64_t pts)
 +  {
++    if (!p || !n) return false;
 +    if (first)
 +    {
 +      for (auto& h:headers)
 +        if (!Send(h.data(),h.size(),pts)) return false;
 +      first=false;
 +    }
++    if (!length) return Annex(p,n,[&](const uint8_t* unit,size_t size){return Send(unit,size,pts);});
 +    while (n)
 +    {
 +      if (n<static_cast<size_t>(length)) return false;
@@ -1087,10 +1201,10 @@ index 0000000..c43b062
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..a50ea0a
+index 0000000..3f36fac
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,78 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1145,6 +1259,29 @@ index 0000000..a50ea0a
 +  uint8_t* plane[3]{};
 +  int stride[3]{};
 +};
++
++inline bool PackTAB(const Image& src,const Image& dst,int w,int h,bool bottomFirst)
++{
++  if (w<32 || w>1920 || w%2 || h<64 || h>2160 || h%4) return false;
++  for (int k=0;k<3;++k)
++  {
++    const int width=w>>(k!=0);
++    if (!src.plane[k] || !dst.plane[k] || src.stride[k]<width || dst.stride[k]<2*width)
++      return false;
++  }
++  for (int k=0;k<3;++k)
++  {
++    const int width=w>>(k!=0), rows=(h/2)>>(k!=0);
++    for (int y=0;y<rows;++y)
++    {
++      auto* out=dst.plane[k]+size_t(y)*dst.stride[k];
++      const auto* top=src.plane[k]+size_t(y)*src.stride[k];
++      std::memcpy(out+bottomFirst*width,top,width);
++      std::memcpy(out+(!bottomFirst)*width,top+size_t(rows)*src.stride[k],width);
++    }
++  }
++  return true;
++}
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 index dabe064..3400961 100644
@@ -1280,7 +1417,7 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..80cbc67 100644
+index 8e15f89..724238a 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -42,8 +42,22 @@ struct DoviRpu
@@ -1292,7 +1429,7 @@ index 8e15f89..80cbc67 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
-+  bool useAdla{};
++  bool useAdla{}, topBottom{}, swapEyes{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{};
 +  bool cut{};
@@ -1356,7 +1493,7 @@ index 88c5971..3c30a5b 100644
    virtual int GetDataLevel() const override;
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 322c2a5..38ee7c8 100644
+index 322c2a5..fb307e9 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -9,6 +9,7 @@
@@ -3013,7 +3150,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..01fb196 100644
+index 92b060b..fe67dce 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3273,6 +3410,49 @@ index 92b060b..01fb196 100644
    {
      return false;
    }
+@@ -1201,7 +1414,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+   else if (m_renderMethod & RENDER_GLSL)
+   {
+     UpdateVideoFilter();
+-    switch(m_renderQuality)
++    // Arrange eyes directly at display resolution, avoiding a half-height FBO.
++    switch((meta.topBottom || meta.swapEyes) ? RQ_SINGLEPASS : m_renderQuality)
+     {
+     case RQ_LOW:
+     case RQ_SINGLEPASS:
+@@ -1325,7 +1539,31 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+     m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
+   }
+
+-  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
++  if (buf.am9.topBottom || buf.am9.swapEyes)
++  {
++    // All AM9 textures (including unwarped frames) contain horizontal views.
++    const int axis=buf.am9.topBottom ? 1 : 0;
++    const float start=m_vert[0][axis], end=m_vert[2][axis], mid=(start+end)*0.5f;
++    for (int eye=0;eye<2;++eye)
++    {
++      for (int i=0;i<4;++i)
++      {
++        const bool far=axis ? i>=2 : (i==1 || i==2);
++        m_vert[i][axis]=far ? (eye?end:mid) : (eye?mid:start);
++      }
++      for (int i=0;i<3;++i)
++      {
++        const auto& rect=planes[i].rect;
++        const float split=(rect.x1+rect.x2)*0.5f;
++        const bool right=(eye!=0)!=buf.am9.swapEyes;
++        m_tex[i][0][0]=m_tex[i][3][0]=right?split:rect.x1;
++        m_tex[i][1][0]=m_tex[i][2][0]=right?rect.x2:split;
++      }
++      glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
++    }
++  }
++  else
++    glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+
+   VerifyGLState();
+
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
 index f719b5a..80e0a68 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h

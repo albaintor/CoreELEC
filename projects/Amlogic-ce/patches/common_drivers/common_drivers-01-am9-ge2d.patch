@@ -1,9 +1,9 @@
 diff --git a/drivers/media/video_processor/video_dev/am9_capture.h b/drivers/media/video_processor/video_dev/am9_capture.h
 new file mode 100644
-index 0000000..b59303d
+index 0000000..f9f16a6
 --- /dev/null
 +++ b/drivers/media/video_processor/video_dev/am9_capture.h
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,365 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by amlvideo.c. Capture before the provider can recycle vf.
 + * No userspace physical addresses, no mapping of decoder memory.
@@ -285,9 +285,12 @@ index 0000000..b59303d
 +	a->width = vf->width;
 +	a->height = vf->height;
 +	if (a->width < 32 || a->width > 3840 / a->views || a->width % 2 ||
-+	    a->height < 32 || a->height > 1088 || a->height % 2)
++	    a->height < 32 || a->height > 2160 || a->height % 2 ||
++	    (a->height > 1088 && (a->views != 1 || a->width > 1920)))
 +		return -ERANGE;
 +	bytes = ALIGN(a->width * a->views, 16) * a->height * 3 / 2;
++	if (bytes > AM9_BYTES)
++		return -ERANGE;
 +	a->target = a->phys;
 +	a->output = am9_target(a, bytes);
 +	if (a->output) {

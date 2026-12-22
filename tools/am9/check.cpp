@@ -14,6 +14,33 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  for (int h:{1080,2160})
+    for (bool reverse:{false,true})
+    {
+      AM9::Image src,dst;
+      Bytes in[3],out[3];
+      for (int k=0;k<3;++k)
+      {
+        const int w=1920>>(k!=0), rows=(h/2)>>(k!=0);
+        src.stride[k]=w+16;
+        dst.stride[k]=2*w+32;
+        in[k].resize(2*rows*src.stride[k]);
+        out[k].resize(rows*dst.stride[k]);
+        src.plane[k]=in[k].data();
+        dst.plane[k]=out[k].data();
+        for (int y=0;y<2*rows;++y)
+          std::fill_n(src.plane[k]+y*src.stride[k],w,1+k*2+y/rows);
+      }
+      assert(!AM9::PackTAB(src,dst,1920,h-2,reverse));
+      assert(AM9::PackTAB(src,dst,1920,h,reverse));
+      for (int k=0;k<3;++k)
+      {
+        const int w=1920>>(k!=0), rows=(h/2)>>(k!=0);
+        for (int y=0;y<rows;++y)
+          for (int x=0;x<dst.stride[k];++x)
+            assert(out[k][y*dst.stride[k]+x]==(x>=2*w?0:1+k*2+((x>=w)!=reverse)));
+      }
+    }
   for (auto fps:{24000.0/1001,24.0,25.0,30000.0/1001,30.0})
   {
     double next=0;
@@ -48,42 +75,61 @@ int main(int argc,char** argv)
   pack(ext,nal[1],2); ext.push_back(1); pack(ext,nal[3],2);
   cfg.insert(cfg.end(),{253,248,248,0,0,0,0,uint8_t(ext.size()+4),'m','v','c','C'});
   cfg.insert(cfg.end(),ext.begin(),ext.end());
-  AM9::MVC mvc;
-  assert(mvc.Open(cfg.data(),cfg.size()));
-  for (int pass=0;pass<2;++pass)
+  for (bool annex:{false,true})
   {
-    int decoded=0,distinct=0;
-    auto read=[&] {
-      while (!mvc.ready.empty())
-      {
-        const auto& f=mvc.ready.front();
-        assert(f.views[0].planes[0] && f.views[1].planes[0]);
-        for (int y=0;y<f.height_Y;++y)
-          if (std::memcmp(f.views[0].planes[0]+y*f.stride_Y,f.views[1].planes[0]+y*f.stride_Y,f.width_Y))
-          {
-            ++distinct;
-            break;
-          }
-        ++decoded;
-        mvc.Pop();
-      }
-    };
-    Bytes packet;
-    int count=0;
-    for (size_t i=4;i<nal.size() && count<32;++i)
+    Bytes config=cfg;
+    if (annex)
     {
-      pack(packet,nal[i],4);
-      if ((nal[i][0]&31)==20)
+      config.clear();
+      for (int i=0;i<4;++i)
       {
-        assert(mvc.Feed(packet.data(),packet.size(),count++*41708LL));
-        packet.clear();
-        read();
+        config.insert(config.end(),{0,0,0,1});
+        config.insert(config.end(),nal[i].begin(),nal[i].end());
       }
     }
-    assert(mvc.End());
-    read();
-    std::cout<<"pairs "<<decoded<<" distinct "<<distinct<<std::endl;
-    assert(decoded==32 && distinct>0);
-    mvc.Reset();
+    AM9::MVC mvc;
+    assert(mvc.Open(config.data(),config.size(),annex));
+    for (int pass=0;pass<2;++pass)
+    {
+      int decoded=0,distinct=0;
+      auto read=[&] {
+        while (!mvc.ready.empty())
+        {
+          const auto& f=mvc.ready.front();
+          assert(f.views[0].planes[0] && f.views[1].planes[0]);
+          for (int y=0;y<f.height_Y;++y)
+            if (std::memcmp(f.views[0].planes[0]+y*f.stride_Y,f.views[1].planes[0]+y*f.stride_Y,f.width_Y))
+            {
+              ++distinct;
+              break;
+            }
+          ++decoded;
+          mvc.Pop();
+        }
+      };
+      Bytes packet;
+      int count=0;
+      for (size_t i=4;i<nal.size() && count<32;++i)
+      {
+        if (annex)
+        {
+          if (i%2) packet.push_back(0);
+          packet.insert(packet.end(),{0,0,1});
+          packet.insert(packet.end(),nal[i].begin(),nal[i].end());
+        }
+        else pack(packet,nal[i],4);
+        if ((nal[i][0]&31)==20)
+        {
+          assert(mvc.Feed(packet.data(),packet.size(),count++*41708LL));
+          packet.clear();
+          read();
+        }
+      }
+      assert(mvc.End());
+      read();
+      std::cout<<"pairs "<<decoded<<" distinct "<<distinct<<std::endl;
+      assert(decoded==32 && distinct>0);
+      mvc.Reset();
+    }
   }
 }
