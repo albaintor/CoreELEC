@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..9395bd9 100644
+index a3b7215..2a6dc31 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,103 @@ msgstr ""
+@@ -26264,3 +26264,111 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -96,21 +96,29 @@ index a3b7215..9395bd9 100644
 +msgstr ""
 +
 +msgctxt "#39874"
-+msgid "AM9 MEMC 3D - Kodi menus and HDMI signalling"
++msgid "AM9 MEMC 3D - Stereoscopic Kodi menus"
 +msgstr ""
 +
 +msgctxt "#39875"
 +msgid "Report the packed output to Kodi for stereoscopic menus and HDMI switching. Use automatic display mode and preferred stereoscopic playback. Disable if the display cannot accept 3D signalling at 4K. Reopen the video after changes."
 +msgstr ""
 +
++msgctxt "#39876"
++msgid "AM9 MEMC 3D - Automatic HDMI switching"
++msgstr ""
++
++msgctxt "#39877"
++msgid "Signal Side by Side or Top/Bottom directly to the display during 3D MEMC playback. Restore 2D on stop. Independent of Kodi menu duplication. Reopen the video after changes."
++msgstr ""
++
 +msgctxt "#39868"
 +msgid "Ultimate HD - 256 x 128 Midpoint (ADLA) / 128 x 64 (GLES)"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..05fa9be 100755
+index 62710ba..9418fe7 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,75 @@
+@@ -47,6 +47,80 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -153,6 +161,11 @@ index 62710ba..05fa9be 100755
 +            </options>
 +          </constraints>
 +          <control type="list" format="string" />
++        </setting>
++        <setting id="videoplayer.am9hdmi3d" type="boolean" label="39876" help="39877">
++          <level>1</level>
++          <default>true</default>
++          <control type="toggle" />
 +        </setting>
 +        <setting id="videoplayer.am9stereogui" type="boolean" label="39874" help="39875">
 +          <level>1</level>
@@ -391,10 +404,10 @@ index 0000000..12cc225
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..507d3ac
+index 0000000..b962d2f
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -420,7 +433,7 @@ index 0000000..507d3ac
 +  std::unique_ptr<CDVDVideoCodecAmlogic> vpu;
 +  CDVDStreamInfo original;
 +  CDVDCodecOptions originalOptions;
-+  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, stereoGui{};
++  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, stereoGui{}, hdmi3D{};
 +  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{};
@@ -689,6 +702,7 @@ index 0000000..507d3ac
 +    const bool even=h.width%2==0 && h.height%2==0;
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
 +    const int layout=settings->GetInt("videoplayer.am9layout");
++    hdmi3D=eyes==2 && settings->GetBool("videoplayer.am9hdmi3d");
 +    stereoGui=eyes==2 && settings->GetBool("videoplayer.am9stereogui");
 +    topBottom=eyes==2 && (layout==2 || (layout==0 && tab));
 +    if (eyes==2)
@@ -877,6 +891,7 @@ index 0000000..507d3ac
 +      }
 +      if (eyes==2)
 +      {
++        b.am9.hdmi3D=hdmi3D;
 +        b.am9.stereoGui=stereoGui;
 +        b.am9.topBottom=topBottom;
 +        b.am9.swapEyes=swapEyes;
@@ -930,6 +945,7 @@ index 0000000..507d3ac
 +      pair.future=std::shared_ptr<CVideoBuffer>(b.videoBuffer,[](CVideoBuffer* p){p->Release();});
 +      pair.currentId=currentId;
 +      pair.views=eyes;
++      pair.hdmi3D=hdmi3D;
 +      pair.stereoGui=stereoGui;
 +      pair.topBottom=topBottom;
 +      pair.swapEyes=swapEyes;
@@ -1595,7 +1611,7 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..b98374d 100644
+index 8e15f89..4d18a8c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -42,8 +42,22 @@ struct DoviRpu
@@ -1607,7 +1623,7 @@ index 8e15f89..b98374d 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
-+  bool useAdla{}, topBottom{}, swapEyes{}, stereoGui{};
++  bool useAdla{}, topBottom{}, swapEyes{}, stereoGui{}, hdmi3D{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{};
 +  bool cut{};
@@ -2990,6 +3006,54 @@ index 0000000..6bee94a
 +  }
 +};
 +}
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h
+new file mode 100644
+index 0000000..0205b04
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <chrono>
++
++namespace AM9
++{
++class Hdmi3D
++{
++public:
++  enum class Mode { Off, SBS, TAB };
++  using Clock=std::chrono::steady_clock;
++
++  template<class Send>
++  void Update(Mode mode,bool reset,Send send,Clock::time_point now=Clock::now())
++  {
++    if (mode!=requested || reset)
++    {
++      requested=mode;
++      pending=mode!=active || (reset && mode!=Mode::Off);
++      attempts=0;
++    }
++    if (!pending || (attempts && now<retry)) return;
++    const char* command=mode==Mode::SBS ? "3dlr" : mode==Mode::TAB ? "3dtb" : "3doff";
++    if (send(command))
++    {
++      active=mode;
++      pending=false;
++    }
++    else
++    {
++      retry=now+std::chrono::milliseconds(500);
++      pending=++attempts<3;
++    }
++  }
++
++private:
++  Mode active{Mode::Off},requested{Mode::Off};
++  bool pending{};
++  int attempts{};
++  Clock::time_point retry{};
++};
++}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9Import.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Import.h
 new file mode 100644
 index 0000000..18cd836
@@ -3718,10 +3782,43 @@ index f719b5a..80e0a68 100644
 
      AVColorPrimaries m_srcPrimaries;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index fc0b886..659937e 100644
+index fc0b886..ba1db67 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-@@ -130,6 +130,12 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
+@@ -35,6 +35,7 @@
+ #include "windowing/WinSystem.h"
+
+ #include <cmath>
++#include <fstream>
+ #include <memory>
+ #include <mutex>
+
+@@ -44,6 +45,16 @@ namespace
+ {
+ // the video start delay the player assumes for a renderer that cannot report its release lead
+ constexpr double UNKNOWN_RELEASE_LEAD_MS = 100.0;
++
++bool SendAM9Stereo(const char* command)
++{
++  std::ofstream config("/sys/class/amhdmitx/amhdmitx0/config");
++  config << command;
++  config.close();
++  const bool ok=!config.fail();
++  CLog::Log(ok?LOGINFO:LOGWARNING,"AM9 MEMC HDMI command={} success={}",command,ok);
++  return ok;
++}
+ } // namespace
+
+ class CRenderManager::CPresentThread : public CThread
+@@ -90,6 +101,7 @@ CRenderManager::~CRenderManager()
+ {
+   std::unique_lock threadLock(m_presentThreadLock);
+   StopPresentThread();
++  m_am9Hdmi.Update(AM9::Hdmi3D::Mode::Off,true,SendAM9Stereo);
+   delete m_pRenderer;
+ }
+
+@@ -130,6 +142,12 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
  bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
  {
 
@@ -3734,7 +3831,17 @@ index fc0b886..659937e 100644
    if (m_amdv_wait_delay == -1)
      m_amdv_wait_delay = aml_amdv_wait(picture.hdrType);
 
-@@ -188,6 +194,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+@@ -140,6 +158,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+     if (!m_bRenderGUI)
+       return true;
+
++    using Mode=AM9::Hdmi3D::Mode;
++    m_am9Output=picture.am9.hdmi3D && picture.am9.views==2
++        ? (picture.am9.topBottom ? Mode::TAB : Mode::SBS) : Mode::Off;
+     if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
+         m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
+     {
+@@ -188,6 +209,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
    {
      std::unique_lock lock(m_statelock);
      m_picture.SetParams(picture);
@@ -3742,15 +3849,44 @@ index fc0b886..659937e 100644
      m_fps = fps;
      m_orientation = orientation;
      m_NumberBuffers  = buffers;
-@@ -644,6 +651,7 @@ void CRenderManager::UnInit()
+@@ -379,6 +401,18 @@ void CRenderManager::FrameMove()
+       FrameWait(50ms);
+     }
+
++    if (!lock.owns_lock())
++      lock.lock();
++    // A modeset clears the vendor InfoFrame even when the layout is unchanged.
++    auto output=m_am9Output;
++    if (output!=AM9::Hdmi3D::Mode::Off)
++    {
++      const auto mode=CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
++      if (mode==RenderStereoMode::SPLIT_HORIZONTAL) output=AM9::Hdmi3D::Mode::TAB;
++      if (mode==RenderStereoMode::SPLIT_VERTICAL) output=AM9::Hdmi3D::Mode::SBS;
++      if (mode==RenderStereoMode::MONO) output=AM9::Hdmi3D::Mode::Off;
++    }
++    m_am9Hdmi.Update(output,m_am9Resignal.exchange(false),SendAM9Stereo);
+     if (!m_presenting)
+       CheckEnableClockSync();
+   }
+@@ -644,6 +678,9 @@ void CRenderManager::UnInit()
    m_clockSync.Reset();
    m_dvdClock.GetVsyncPhase().SetPhasePeriod(0);
    m_picture.Reset();
++  m_am9Output=AM9::Hdmi3D::Mode::Off;
++  m_am9Hdmi.Update(m_am9Output,true,SendAM9Stereo);
 +  m_am9Gles = false;
    m_bRenderGUI = false;
    CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
 
-@@ -1130,7 +1138,7 @@ void CRenderManager::UpdateResolution()
+@@ -1061,6 +1098,7 @@ void CRenderManager::UpdateDisplayFps()
+   if (res == m_displayFpsResolution && !m_displayFpsStale)
+     return;
+
++  m_am9Resignal = true;
+   m_displayFpsResolution = res;
+   m_displayFps = static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
+   m_displayFpsStale = false;
+@@ -1130,7 +1168,7 @@ void CRenderManager::UpdateResolution()
 
  bool CRenderManager::IsSwitchGateOpen() const
  {
@@ -3760,14 +3896,25 @@ index fc0b886..659937e 100644
  }
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
-index 1fbe01c..1a62c1e 100644
+index 1fbe01c..83bf7e4 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
-@@ -220,6 +220,7 @@ protected:
+@@ -8,6 +8,7 @@
+
+ #pragma once
+
++#include "AM9Hdmi.h"
+ #include "DVDClock.h"
+ #include "DebugRenderer.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+@@ -220,6 +221,10 @@ protected:
    mutable CCriticalSection m_statelock;
    CCriticalSection m_presentlock;
    CCriticalSection m_datalock;
 +  std::atomic_bool m_am9Gles{false};
++  std::atomic_bool m_am9Resignal{false};
++  AM9::Hdmi3D m_am9Hdmi;
++  AM9::Hdmi3D::Mode m_am9Output{AM9::Hdmi3D::Mode::Off};
    std::atomic_bool m_bTriggerUpdateResolution{false};
    bool m_bRenderGUI = true;
    bool m_renderedDebugOverlay = false;

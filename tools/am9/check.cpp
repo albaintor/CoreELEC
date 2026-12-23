@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "AM9MVC.h"
+#include "../../VideoRenderers/AM9Hdmi.h"
 #include "AM9Motion.h"
 #include <cassert>
 #include <fstream>
@@ -14,6 +15,30 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  {
+    using HDMI=AM9::Hdmi3D;
+    using Mode=HDMI::Mode;
+    HDMI signal;
+    std::vector<std::string> writes;
+    auto send=[&](const char* command){writes.emplace_back(command);return true;};
+    signal.Update(Mode::Off,true,send);
+    signal.Update(Mode::SBS,false,send);
+    for (int i=0;i<240;++i) signal.Update(Mode::SBS,false,send);
+    signal.Update(Mode::SBS,true,send);
+    signal.Update(Mode::TAB,false,send);
+    signal.Update(Mode::Off,false,send);
+    signal.Update(Mode::Off,true,send);
+    assert((writes==std::vector<std::string>{"3dlr","3dlr","3dtb","3doff"}));
+    int calls=0;
+    auto fail=[&](const char*){++calls;return false;};
+    auto t=HDMI::Clock::now();
+    for (int i=0;i<100;++i)
+      signal.Update(Mode::TAB,false,fail,t+std::chrono::milliseconds(i*20));
+    assert(calls==3);
+    signal.Update(Mode::TAB,true,send);
+    signal.Update(Mode::Off,true,send);
+    assert(writes.size()==6 && writes.back()=="3doff");
+  }
   Edge264MvcFrame partial{};
   assert(AM9::ViewIndex(partial,0,false)==-1);
   uint8_t sample=1;
