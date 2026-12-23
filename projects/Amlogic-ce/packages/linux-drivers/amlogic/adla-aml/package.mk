@@ -17,6 +17,10 @@ make_target() {
 }
 
 makeinstall_target() {
-  # Keep the platform alias out of depmod until the S6 has been tested.
+  # Only load on the tested AM9 Pro device tree, outside generic modalias matching.
   install -Dm0644 "${PKG_BUILD}/drivers/adla/kmd/adla_core.ko" "${INSTALL}/usr/lib/am9/adla_core.ko"
+}
+
+post_install() {
+  enable_service am9-adla.service
 }

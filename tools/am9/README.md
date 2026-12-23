@@ -10,13 +10,12 @@ Depuis une branche locale qui suit albaintor/CoreELEC, branche am9-native-memc, 
 ```sh
 git pull --ff-only
 export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
-./scripts/clean common_drivers
-./scripts/clean linux
+./scripts/clean adla-aml
 ./scripts/clean kodi
 make image
 ```
 
-Le noyau intègre common_drivers au dépaquetage. Les sources edge264-mvc et les poids am9rife sont récupérés automatiquement. Conserver une image fonctionnelle pour revenir en arrière en cas de problème.
+Ces commandes mettent à jour une image de la branche qui intègre déjà la capture GE2D et les modèles ADLA. Si le correctif de common_drivers a aussi changé, nettoyer common_drivers et linux avant de reconstruire.
 
 ## Décodage expérimental Amlogic
 
@@ -24,13 +23,13 @@ Activer l’accélération amcodec et autoriser la résolution du fichier. Kodi 
 
 ### Essai DMA-BUF sur Amlogic-no
 
-Cette option expérimentale demande la reconstruction de common_drivers, linux et kodi comme indiqué plus haut. Elle est désactivée par défaut. Activer le pilote ADLA comme d’habitude. Arrêter la lecture avant chaque changement de mode puis relancer le même extrait, idéalement 45 secondes de 1080p en Ultimate HD avec Adaptive quality.
+La capture DMA-BUF et l’import EGL sont automatiques. Si le pilote refuse l’export, Kodi revient à la copie. Les commandes suivantes sont réservées aux comparaisons de performance.
 
 | Mode | Commande SSH avant ouverture du film |
 |---|---|
-| Référence | `rm -f /storage/.config/am9-dmabuf /storage/.config/am9-dmabuf-no-egl` |
-| Capture DMA-BUF et transfert GLES classique | `touch /storage/.config/am9-dmabuf /storage/.config/am9-dmabuf-no-egl` |
-| Capture DMA-BUF et import EGL | `rm -f /storage/.config/am9-dmabuf-no-egl && touch /storage/.config/am9-dmabuf` |
+| Copie classique | `touch /storage/.config/am9-disable-dmabuf` |
+| DMA-BUF sans import EGL | `rm -f /storage/.config/am9-disable-dmabuf && touch /storage/.config/am9-dmabuf-no-egl` |
+| Rétablir le fonctionnement automatique | `rm -f /storage/.config/am9-disable-dmabuf /storage/.config/am9-dmabuf-no-egl` |
 
 La première image conserve la copie habituelle. Le pilote crée ensuite à la demande jusqu’à dix destinations contiguës sur heap-cached-codecmm. Il conserve le tampon de secours pour les images incompatibles et lorsque toutes les destinations sont occupées. Il ne partage ni les surfaces du décodeur ni les contenus protégés. La fermeture du lecteur libère les références du pilote. Le rendu conserve les descripteurs des textures jusqu’au signal de fin de lecture du GPU.
 
@@ -38,7 +37,7 @@ La première image conserve la copie habituelle. Le pilote crée ensuite à la d
 
 Après les premières importations, `reused` compte les images pour lesquelles les trois noms de textures ont été réutilisés. Les EGLImage sont toujours créées pour chaque nouvelle surface. Si le pilote refuse la réaffectation, `retry=true` indique le retour aux textures neuves pour le reste de la session de rendu.
 
-Pour tester les contours et la stabilité temporelle, sélectionner Ultimate HD (ADLA 256 × 128) avec adaptation activée et créer `touch /storage/.config/am9-hd-temporal` en SSH avant de rouvrir le film. Comparer le même passage sans le fichier (`rm -f /storage/.config/am9-hd-temporal`). Le compteur cumulatif `historyPairs` indique les paires consécutives éligibles, même si les contrôles locaux rejettent le lissage. Les deux yeux ont des historiques séparés. En MVC, vérifier `views=2`, la cadence, les replis Fast et la séparation des vues avant de conclure sur la qualité.
+Pour tester les contours et la stabilité temporelle, sélectionner Ultimate en 2D (ADLA 256 × 128) et créer `touch /storage/.config/am9-hd-temporal` en SSH avant de rouvrir le film. Comparer le même passage sans le fichier (`rm -f /storage/.config/am9-hd-temporal`). Le compteur cumulatif `historyPairs` indique les paires consécutives éligibles, même si les contrôles locaux rejettent le lissage. Les deux yeux ont des historiques séparés. En MVC, vérifier `views=2`, la cadence, les replis Fast et la séparation des vues avant de conclure sur la qualité.
 
 La suppression des copies explicites concerne GE2D → Kodi → textures GLES. Le VPU, la conversion GE2D, les lectures CPU pour ADLA et les sorties interpolées restent nécessaires. Le pilote graphique peut encore effectuer des copies internes. Comparer les moyennes de capture, la cadence et les pertes à réglages identiques.
 
@@ -52,13 +51,13 @@ La ligne AM9 VPU selection donne les dimensions communiquées par le démultiple
 
 La ligne AM9 VPU GE2D active confirme le transfert d’une image. Pour un MKV MVC 1080p, attendre 3840x1080 et views=2. Pour un SBS ou Top/Bottom déjà assemblé, views=1 décrit la surface décodée unique. La moyenne mesure les appels qui ont retourné une image, y compris GE2D et la copie. Elle exclut le temps passé à attendre les données et le rendu GPU. En cas d’échec, AM9 VPU capture failed annonce une tentative de reprise logicielle avec les derniers paquets conservés. Une coupure est possible jusqu’à la prochaine image clé.
 
-AM9 MEMC - Adaptive quality est actif par défaut. En cas de pertes, le moteur retire d’abord une passe de raffinement par fenêtre de mesure, de la plus fine à la plus large. Ultimate réduit d’abord la résolution si nécessaire, puis passe au calcul à mi-intervalle. Lorsque ces allègements sont épuisés, Detail ou Ultimate peuvent passer à Balanced sans passes fines, puis à Fast. Les lignes reduced work indiquent les changements intermédiaires. Pour comparer à qualité fixe, désactiver cette option et relancer la lecture. La récupération en cas d’erreur GLES reste active. Le journal signale chaque baisse par AM9 GLES cadence fallback. Une fenêtre de cinq secondes doit perdre plus de 5 % des sorties avec un débit de soumission inférieur à 95 % de la cible. La cadence générée doit rester à ±10 % de la cible et la fréquence de Kodi atteindre au moins 97 % de celle-ci. En cas de saturation extrême de RIFE, un contrôle dès deux secondes permet un passage direct à Fast si les soumissions tombent sous 40 % de la cible, avec une production entre 30 et 110 % de la cible et plus d’une sortie sur trois perdue. Le profil choisi revient à la prochaine ouverture. Les réglages enregistrés restent inchangés.
+La qualité s’adapte automatiquement pendant la lecture. Le journal signale les réductions de charge par `reduced work` et les changements de profil par `cadence fallback`. Le profil enregistré revient à la prochaine ouverture.
 
 ## Essai visuel
 
-Dans Paramètres > Lecteur > Vidéos, section de lecture, AM9 MEMC 2D et AM9 MEMC 3D sont indépendants. Choix Off, Fast, Balanced (défaut), Detail et Ultimate (RIFE 4.6 expérimental). Commencer par Fast. Arrêter et relancer la vidéo pour appliquer. Vérifier dans kodi.log la ligne AM9 MEMC avec la cadence source et la cadence cible. Un flux incompatible doit rester sur le lecteur normal.
+Dans Paramètres > Lecteur > Vidéos, choisir indépendamment MEMC 2D et MEMC 3D. Chaque liste propose Off, Fast, Balanced (défaut), Detail et Ultimate (RIFE). Les choix sont conservés à la mise à jour et appliqués à la prochaine lecture. Les sources incompatibles suivent le chemin Kodi normal.
 
-Activer l'ajustement de fréquence au démarrage et à l'arrêt, autoriser 2160p59,94 et 2160p60 si disponibles. Pour le MVC, le tampon vidéo 3840 × 1080 contient deux vues, affichées sur un écran 16/9 dans une trame 2160p. Dans « AM9 MEMC 3D output », Auto conserve le Top/Bottom pour les entrées top_bottom et bottom_top et sort le MVC et le SBS en SBS. On peut aussi imposer SBS ou Top/Bottom à la prochaine lecture. « AM9 MEMC 3D - Automatic HDMI switching » est activé par défaut. Laisser le projecteur en automatique. Le lecteur écrit 3dlr pour le SBS, 3dtb pour le Top/Bottom et 3doff à l’arrêt ou au retour en 2D. Un changement de résolution ou une réinitialisation de l’affichage réarme la signalisation. Vérifier `AM9 MEMC HDMI command=` dans kodi.log. Le succès confirme l’écriture dans le pilote, sans attester la présence de deux vues distinctes. Désactiver cette option et rouvrir le film pour revenir à la sélection manuelle sur les équipements incompatibles.
+Laisser le projecteur en détection automatique. Le MEMC conserve le Top/Bottom et le SBS et convertit le MVC en SBS. La signalisation HDMI suit le format de sortie et revient en 2D à l’arrêt. Les réglages Kodi de fréquence et la liste blanche des modes d’affichage restent applicables.
 
 Kodi gère les menus 3D avec ses réglages habituels. Le MEMC annonce automatiquement le format de sortie assemblé (left_right ou top_bottom), y compris pour un MVC converti, sans demander un mode HDMI frame packing. Pour une activation sans dialogue, choisir le mode de lecture stéréoscopique préféré et le mode d’affichage préféré automatique dans Kodi. Le mode Demander conserve le dialogue de sélection. Le journal indique `AM9 MEMC Kodi stereo request=` lorsque le format change. La duplication des menus ne garantit pas que la seconde vue MVC a été décodée.
 
@@ -70,10 +69,9 @@ Sur un panoramique, comparer les profils sur le même plan. Vérifier les contou
 - MVC sur piste AVC avec avcC et paramètres de la vue dépendante, notamment mvcC, ou en Annex B identifié AMVC par Kodi. La lecture des ISO reste à valider. Pas de prise en charge MEMC des sources protégées, des entrées via fournisseur externe, du HDR ou des films UHD 2D.
 - Fast conserve sa grille de 64 puis 16 pixels. Balanced et Detail sélectionnent séparément les déplacements avant et arrière parmi les candidats communs. Les deux champs sont écrits simultanément. Les passes locales vérifient la cohérence aller-retour et comparent les déplacements près des occultations. Balanced utilise des grilles supplémentaires de 6 et 4 pixels et Detail ajoute une grille de 2 pixels. Ces pas sont exprimés en pixels source approximatifs. Les shaders parcourent les grilles entières et écartent tôt les zones fiables. Le choix de mouvement est commun à Y, U et V.
 - L’analyse classique peut commencer lors de la présentation d’une image source, sauf sur coupure. Kodi évite les synchronisations de tampons déjà en texture. La copie GE2D et les transferts des nouvelles sources restent nécessaires. Le contexte GLES reste celui de Kodi.
-- Sans pilote ADLA, Ultimate utilise RIFE 4.6 sur le GPU avec des proportions conservées. AM9 RIFE - Motion analysis propose 128 × 64 à mi-intervalle, 128 × 64 à chaque phase (défaut) ou 256 × 160 à chaque phase. Le mode à mi-intervalle adapte les déplacements à chaque instant. Les modes Exact recalculent les vecteurs et le masque à l’instant demandé. Ils peuvent perdre beaucoup d’images. Les poids sont installés dans /usr/share/kodi/am9/flownet.bin.
-- En réglages avancés, AM9 RIFE - GPU compute active les convolutions résiduelles par groupes de 64 invocations avec mémoire partagée si GLES 3.1 est disponible. En mode GLES, la ligne AM9 RIFE donne la taille, exact et compute. En cas d’indisponibilité, le moteur revient aux shaders de fragments. Un échec du réseau déclenche Fast. Avec le pilote chargé, Ultimate sélectionne le calcul ADLA décrit ci-dessous.
+- Ultimate utilise ADLA si le pilote, la bibliothèque et les modèles sont présents. Sinon, Kodi tente RIFE sur le GPU en 128 × 64 à mi-intervalle, avec les shaders de calcul GLES quand ils sont disponibles.
 - Les deux options sur Off rétablissent le choix normal du décodeur et de la fréquence à la prochaine ouverture. Revenir au mode automatique du projecteur si un mode 3D était forcé.
-- Audio et sous-titres suivent les chemins Kodi existants. La duplication des sous-titres et menus dans les deux vues n'est pas implémentée. Si une vidéo saccade ou ne démarre pas, désactiver le niveau correspondant puis relancer.
+- Le son, les sous-titres et le choix du mode stéréoscopique restent gérés par Kodi.
 
 ## Vérification séparée du moteur
 
@@ -107,19 +105,19 @@ cc -std=gnu11 -Wall -Werror -I"$t" tools/am9/capture-test.c -o "$t/check"
 
 ## Essai ADLA sur Ugoos AM9 Pro
 
-Pour mettre à jour une image qui comporte déjà la capture GE2D, conserver les compilations de Linux et common_drivers. Mettre à jour la branche, nettoyer uniquement Kodi et reconstruire l’image avec les variables de la section Construction.
+Sur l’AM9 Pro, le service `am9-adla.service` charge le module avant Kodi. Il vérifie l’identifiant matériel `s6_s905x5_ugoos_am9_pro` et ignore un pilote déjà chargé. Aucun modèle de test ni téléchargement au démarrage.
 
-Sur Amlogic-no aarch64, les paquets adla-aml et libadla-aml installent le pilote Khadas 1.4.0.3 et les bibliothèques propriétaires VIM4 de génération 1.4. Le module reste hors du répertoire de chargement automatique. Le test vérifie l’identifiant du DT avant toute tentative de chargement. Fermer la lecture et conserver une image de secours, car ce pilote expérimental peut bloquer la box.
+Le module reste hors du chargement générique pour les autres appareils. Si le chargement échoue, Kodi peut démarrer et utiliser le GPU.
 
-En SSH, lancer `am9-npu-test --load`. La commande charge le module jusqu’au redémarrage, recherche /dev/adla0 et lance le classifieur Linux sur l’exemple S905X5 du SDK Khadas. Sans --load, le pilote doit déjà être chargé. Le premier essai nécessite Internet pour deux téléchargements vérifiés par SHA-256 dans /storage/.cache/am9-adla.
+Diagnostic facultatif en SSH avec `systemctl status am9-adla.service`, puis `am9-npu-test`. Ce dernier teste le classifieur et peut télécharger les données de test. La lecture normale ne le lance jamais.
 
 Attendre `ADLA fish top1=2 expected=2` et un code de retour nul. Un échec 3 indique le refus du modèle, 4 l’entrée, 5 la sortie et 6 une classe inattendue. En cas d’échec, conserver la sortie complète et `dmesg | grep -i adla | tail -40`. Ce test ne mesure ni les performances de RIFE ni l’AI-SR.
 
 ## RIFE 4.6 sur ADLA (expérimental)
 
-Depuis une image qui comporte déjà les paquets ADLA, nettoyer seulement libadla-aml et kodi avant de reconstruire. Le pilote reste manuel. Après le démarrage, hors lecture, exécuter `am9-npu-test --load`, puis `am9-rife-test`. Ce test mesure un œil pour les tailles 128 et 192 aux phases 0,5, 0,2 et 0,8, puis en 256 × 128 à la phase 0,5. Les déplacements attendus changent avec la phase. Une erreur 7 indique un écart de plus de 1,5 pixel sur la translation de huit pixels. Les codes 10 à 13 concernent l’entrée, 20 à 23 la sortie et 30 à 33 les valeurs du bloc indiqué par le dernier chiffre.
+La commande facultative `am9-rife-test` mesure les durées sur un œil. Elle ne modifie aucun réglage Kodi.
 
-Choisir Ultimate puis AM9 RIFE - Motion analysis. Relancer la vidéo après chaque changement. Le réglage est commun aux lectures 2D et 3D.
+Les modes ci-dessous sont internes. Les variantes Exact restent disponibles pour les essais du moteur.
 
 | Mode | ADLA | Traitement |
 |---|---|---|
@@ -129,17 +127,17 @@ Choisir Ultimate puis AM9 RIFE - Motion analysis. Relancer la vidéo après chaq
 | 3 | 192 × 96 Midpoint | Une inférence par paire et par œil, stabilisation GLES |
 | 4 | Ultimate HD 256 × 128 Midpoint | Une inférence par paire et par œil, affinage GPU guidé par la luminance |
 
-Ultimate HD est expérimental. Commencer en 2D à 23,976 i/s. Avec Adaptive quality désactivé, la trace `trajectory=guided-hd` confirme le passage dans le nouveau rendu. Le GPU vérifie les vecteurs sur la grille du modèle puis compare les trajectoires voisines sur une grille au quart des dimensions source, plafonnée à 480 × 270 par œil. Il réutilise le résultat aux phases suivantes de la paire. Sans ADLA, le mode 4 utilise le repli GLES 128 × 64 Midpoint.
+En 2D, Ultimate sélectionne le modèle 256 × 128 puis 192 × 96 ou 128 × 64 si les fichiers manquent.
 
 À 23,976 i/s, le budget moyen pour les calculs ADLA est de 41,7 ms par paire, soit 20,85 ms par œil en stéréo avec le traitement séquentiel actuel. Vérifier aussi `submitted/s`, `skipped` et `fallbackFast` sur une scène de 30 secondes.
 
-En stéréo avec Adaptive quality, les demandes ADLA 1 à 4 utilisent 192 × 96 Midpoint jusqu’à 25 i/s puis 128 × 64 Midpoint au-delà. Le mode 0 reste inchangé. Vérifier `AM9 RIFE stereo requested=4 effective=3` pour une source 23,976 i/s. La phase de préparation et GLES utilisent le même rapport d’image pour le Half Top/Bottom. Désactiver Adaptive quality pour tester le profil demandé sans adaptation.
+En 3D, Ultimate sélectionne le modèle 192 × 96 jusqu’à 25 i/s environ, puis 128 × 64. Avec le VPU en MVC et ADLA, le décodeur conserve cinq images de sortie en avance.
 
 Pour une source stéréo en 192 × 96 Midpoint adaptatif, `trajectory=stereo-v1` indique une correction locale des déplacements à partir des deux images de luminance. Elle est désactivée si le débit de soumission descend sous 95 % de la cible lorsque les résultats ADLA dominent. Pour comparer le même passage sans correction, créer `touch /storage/.config/am9-no-stereo-refine` et rouvrir le film. Supprimer ce fichier pour réactiver la correction à la lecture suivante.
 
 En MVC, le routage de capture vise directement decoder.h264mvc puis amlvideo et amvideo. En cas de délai dépassé, le journal contient la carte VFM et les compteurs du décodeur si disponibles. Pour le secours logiciel, `stereo` compte les paires complètes et `baseOnly` les images où la vue de base a été dupliquée faute de vue dépendante. Une valeur stereo durablement nulle signifie que la lecture reste en 2D. Dans le secours logiciel, la ligne AM9 MEMC MVC NAL compte les paramètres complémentaires (subsetSPS), les tranches de type 20 reçues (slices20) et celles refusées par edge264 (rejected20). La capture interroge directement la file non bloquante de video10. Si aucune première image ne sort en trois secondes de tentatives après ouverture du décodeur, Kodi tente de rejouer les paquets en logiciel. Vérifier `AM9 VPU MVC`, `AM9 VPU GE2D active` et `AM9 MEMC software reopen`. Le décodage logiciel de secours ne garantit pas la cadence.
 
-En 2D avec **Adaptive quality** actif, les modes ADLA 2, 3 et 4 passent par `trajectory=compact-v4`. Commencer par le mode 2 (192 × 96 Exact) pour les mouvements rapides. En mode compact avec projection=false, le GPU vérifie les déplacements sur trois points par candidat à la résolution du modèle. En mode 4 cette passe remplace aussi la grille 480 × 270. Les modes 2 et 4 démarrent directement avec `projection=true` lorsque Adaptive quality est actif. Le mode 3 peut y passer après une perte de cadence. Ce réglage conserve le recentrage des vecteurs et la visibilité sans recherche locale pour le reste de la lecture. Désactiver Adaptive quality et rouvrir le film pour retrouver la recherche complète.
+En 2D, `trajectory=compact-v4` indique le rendu compact.
 
 Le thread ADLA partage les entrées déjà converties entre paires consécutives, avec au plus deux paires en attente. Il prépare une texture RGBA16F de huit octets par position et par œil (déplacement relatif, visibilité et canal réservé). La capture peut utiliser le partage DMA-BUF décrit plus haut.
 
@@ -151,7 +149,7 @@ En Exact et Midpoint sur ADLA, `visibility=v3` indique que le GPU renforce le ch
 
 `AM9 RIFE ADLA completed` compte les champs calculés, avec la taille, le mode et le temps moyen pour toutes les vues. `interpolated` et `fallbackFast` distinguent les interpolations soumises avec le champ ADLA de celles reconstruites par Fast quand le résultat manque. En Exact, le choix est fait à chaque phase. Le niveau GLES 1 indique que Fast reste disponible. Contrôler aussi les images sautées et les intervalles supérieurs à 25 ms.
 
-Pour forcer l’ancien chemin Ultimate GLES, créer `/storage/.config/am9-disable-adla` et rouvrir le film. Supprimer ce fichier pour réactiver ADLA. Sans pilote, Ultimate reprend les réglages GLES. Les autres profils conservent leur chemin habituel.
+Pour le diagnostic, le fichier `/storage/.config/am9-disable-adla` désactive ADLA à la prochaine lecture et empêche le chargement au redémarrage. Le supprimer puis redémarrer pour rétablir le fonctionnement automatique.
 
 ### Reproduire les quatre blocs de chaque résolution
 

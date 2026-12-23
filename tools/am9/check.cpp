@@ -94,13 +94,13 @@ int main(int argc,char** argv)
   for (bool reverse:{false,true})
     for (int eye:{0,1})
       assert(AM9::ViewIndex(partial,eye,reverse)==(eye^int(reverse)));
-  for (int mode=0;mode<=4;++mode)
-  {
-    assert(AM9::AdlaMode(mode,1,23.976,true)==mode);
-    assert(AM9::AdlaMode(mode,2,23.976,false)==mode);
-    assert(AM9::AdlaMode(mode,2,23.976,true)==(mode?3:0));
-    assert(AM9::AdlaMode(mode,2,30,true)==0);
-  }
+  assert(AM9::AdlaMode(1,23.976,true,true)==4);
+  assert(AM9::AdlaMode(1,24,false,true)==3);
+  assert(AM9::AdlaMode(1,24,false,false)==0);
+  assert(AM9::AdlaMode(2,23.976,true,true)==3);
+  assert(AM9::AdlaMode(2,25,true,true)==3);
+  assert(AM9::AdlaMode(2,24,true,false)==0);
+  assert(AM9::AdlaMode(2,29.97,true,true)==0);
   assert(AM9::AdlaAspect(3840,540,2)==AM9::AdlaAspect(3840,1080,2));
   assert(AM9::AdlaAspect(3840,540,2)==AM9::AdlaAspect(1920,1080,1));
   for (int h:{1080,2160})

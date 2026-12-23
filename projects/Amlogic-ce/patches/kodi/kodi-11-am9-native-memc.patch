@@ -1,18 +1,18 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..38735b5 100644
+index a3b7215..ce144c8 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,103 @@ msgstr ""
+@@ -26264,3 +26264,31 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
 +
 +msgctxt "#39851"
-+msgid "AM9 MEMC 2D"
++msgid "MEMC 2D"
 +msgstr ""
 +
 +msgctxt "#39852"
-+msgid "AM9 MEMC 3D (SBS / Top-Bottom / MVC)"
++msgid "MEMC 3D"
 +msgstr ""
 +
 +msgctxt "#39853"
@@ -28,89 +28,17 @@ index a3b7215..38735b5 100644
 +msgstr ""
 +
 +msgctxt "#39856"
-+msgid "Experimental GPU interpolation with Amlogic hardware decoding and software fallback for progressive SDR video. Takes effect on the next playback. Match the manual 3D mode on the projector to the AM9 output."
++msgid "Select the interpolation quality for progressive SDR video. Kodi automatically chooses hardware acceleration and adapts to playback speed. Changes apply on the next playback."
 +msgstr ""
 +
 +msgctxt "#39857"
-+msgid "Ultimate - RIFE 4.6 GPU (experimental)"
-+msgstr ""
-+
-+msgctxt "#39858"
-+msgid "AM9 MEMC - Adaptive quality"
-+msgstr ""
-+
-+msgctxt "#39859"
-+msgid "Reduce refinement before switching profiles if frames are skipped. Disable to compare fixed profiles. GPU errors still trigger recovery. Restart playback to apply."
-+msgstr ""
-+
-+msgctxt "#39860"
-+msgid "AM9 RIFE - GPU compute"
-+msgstr ""
-+
-+msgctxt "#39861"
-+msgid "Use OpenGL ES 3.1 shared memory for RIFE convolutions when available. Disable to compare fragment shaders. Restart playback to apply."
-+msgstr ""
-+
-+msgctxt "#39862"
-+msgid "AM9 RIFE - Motion analysis"
-+msgstr ""
-+
-+msgctxt "#39863"
-+msgid "Exact modes estimate flow and visibility at each requested instant. Higher resolutions can cause severe frame drops. Restart playback to apply."
-+msgstr ""
-+
-+msgctxt "#39864"
-+msgid "128 x 64 - Midpoint"
-+msgstr ""
-+
-+msgctxt "#39865"
-+msgid "128 x 64 - Exact"
-+msgstr ""
-+
-+msgctxt "#39866"
-+msgid "192 x 96 - Exact (ADLA) / 256 x 160 (GLES)"
-+msgstr ""
-+
-+msgctxt "#39867"
-+msgid "192 x 96 - Midpoint (ADLA) / 128 x 64 (GLES)"
-+msgstr ""
-+
-+msgctxt "#39869"
-+msgid "AM9 MEMC 3D output"
-+msgstr ""
-+
-+msgctxt "#39870"
-+msgid "Applies on the next playback. Auto keeps Top/Bottom sources vertical and outputs MVC and SBS horizontally. Select the same layout on the projector if automatic switching is unavailable."
-+msgstr ""
-+
-+msgctxt "#39871"
-+msgid "Auto (MVC to SBS)"
-+msgstr ""
-+
-+msgctxt "#39872"
-+msgid "Side by Side (SBS)"
-+msgstr ""
-+
-+msgctxt "#39873"
-+msgid "Top/Bottom (TAB)"
-+msgstr ""
-+
-+msgctxt "#39876"
-+msgid "AM9 MEMC 3D - Automatic HDMI switching"
-+msgstr ""
-+
-+msgctxt "#39877"
-+msgid "Signal Side by Side or Top/Bottom directly to the display during 3D MEMC playback. Restore 2D on stop. Independent of Kodi menu duplication. Reopen the video after changes."
-+msgstr ""
-+
-+msgctxt "#39868"
-+msgid "Ultimate HD - 256 x 128 Midpoint (ADLA) / 128 x 64 (GLES)"
++msgid "Ultimate (RIFE)"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..cd6def7 100755
+index 62710ba..86887d6 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,75 @@
+@@ -47,6 +47,34 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -138,47 +66,6 @@ index 62710ba..cd6def7 100755
 +              <option label="39854">2</option>
 +              <option label="39855">3</option>
 +              <option label="39857">4</option>
-+            </options>
-+          </constraints>
-+          <control type="list" format="string" />
-+        </setting>
-+        <setting id="videoplayer.am9layout" type="integer" label="39869" help="39870">
-+          <level>1</level>
-+          <default>0</default>
-+          <constraints>
-+            <options>
-+              <option label="39871">0</option>
-+              <option label="39872">1</option>
-+              <option label="39873">2</option>
-+            </options>
-+          </constraints>
-+          <control type="list" format="string" />
-+        </setting>
-+        <setting id="videoplayer.am9hdmi3d" type="boolean" label="39876" help="39877">
-+          <level>1</level>
-+          <default>true</default>
-+          <control type="toggle" />
-+        </setting>
-+        <setting id="videoplayer.am9adaptive" type="boolean" label="39858" help="39859">
-+          <level>1</level>
-+          <default>true</default>
-+          <control type="toggle" />
-+        </setting>
-+        <setting id="videoplayer.am9compute" type="boolean" label="39860" help="39861">
-+          <level>2</level>
-+          <default>true</default>
-+          <control type="toggle" />
-+        </setting>
-+        <setting id="videoplayer.am9rifemode" type="integer" label="39862" help="39863">
-+          <level>2</level>
-+          <default>1</default>
-+          <constraints>
-+            <options>
-+              <option label="39864">0</option>
-+              <option label="39865">1</option>
-+              <option label="39866">2</option>
-+              <option label="39867">3</option>
-+              <option label="39868">4</option>
 +            </options>
 +          </constraints>
 +          <control type="list" format="string" />
@@ -396,10 +283,10 @@ index 0000000..7bf0cb4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..7e6e040
+index 0000000..ab69f82
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,632 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -698,33 +585,36 @@ index 0000000..7e6e040
 +    const bool forced=(h.codecOptions & CODEC_FORCE_SOFTWARE)!=0;
 +    const bool even=h.width%2==0 && h.height%2==0;
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
-+    const int layout=settings->GetInt("videoplayer.am9layout");
-+    hdmi3D=eyes==2 && settings->GetBool("videoplayer.am9hdmi3d");
-+    topBottom=eyes==2 && (layout==2 || (layout==0 && tab));
++    hdmi3D=eyes==2;
++    topBottom=tab;
 +    if (eyes==2)
 +      CLog::Log(LOGINFO,"AM9 MEMC 3D source={} packing={} output={}",h.stereo_mode,
 +                mvc?(AnnexMVC(h)?"AnnexB":"avcC"):(tab?"TAB":"SBS"),topBottom?"TAB":"SBS");
 +    adla.reset();
-+    dmaEnabled=access("/storage/.config/am9-dmabuf",F_OK)==0;
++    dmaEnabled=access("/storage/.config/am9-disable-dmabuf",F_OK)!=0;
 +    dmaCount=0;
 +    if (level==4)
 +    {
-+      int mode=std::clamp(settings->GetInt("videoplayer.am9rifemode"),0,4);
++      int mode=0;
 +      const bool device=access("/dev/adla0",R_OK|W_OK)==0;
 +      const bool library=access("/usr/lib/librife-adla.so",R_OK)==0;
-+      const bool model=access("/usr/share/am9/rife/if3.adla",R_OK)==0;
-+      const bool disabled=access("/storage/.config/am9-disable-adla",F_OK)==0;
-+      if (!device || !library || !model || disabled)
-+        CLog::Log(LOGINFO,"AM9 ADLA unavailable deviceRW={} library={} model={} disabled={}",
-+                  device,library,model,disabled);
-+      if (device && library && model && !disabled)
++      const auto available=[](const char* directory)
 +      {
-+        const int requested=mode;
-+        mode=AdlaMode(requested,eyes,fps,settings->GetBool("videoplayer.am9adaptive"));
-+        if (eyes==2)
-+          CLog::Log(LOGINFO,"AM9 RIFE stereo requested={} effective={} fps={:.3f}",requested,mode,fps);
-+        adla=std::make_unique<Adla>(mode);
++        for(int i=0;i<4;++i)
++        {
++          const auto file=std::string("/usr/share/am9/rife/")+directory+"if"+std::to_string(i)+".adla";
++          if(access(file.c_str(),R_OK)!=0) return false;
++        }
++        return true;
++      };
++      const bool disabled=access("/storage/.config/am9-disable-adla",F_OK)==0;
++      if (device && library && !disabled)
++      {
++        mode=AdlaMode(eyes,fps,available("ultimate/"),available("hd/"));
++        if (mode || available("")) adla=std::make_unique<Adla>(mode);
 +      }
++      if (!adla)
++        CLog::Log(LOGINFO,"AM9 ADLA unavailable deviceRW={} library={} disabled={}",device,library,disabled);
 +      CLog::Log(LOGINFO,"AM9 RIFE backend={} mode={}",adla?"ADLA + GLES":"GLES",mode);
 +    }
 +    CLog::Log(LOGINFO,"AM9 VPU selection {}x{} codec={} profile={} mvc={} amcodec={} forcedSW={} retry={} even={}",
@@ -1355,10 +1245,10 @@ index 0000000..8e308ce
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..098b804
+index 0000000..ac92ec8
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,125 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1402,11 +1292,12 @@ index 0000000..098b804
 +  }
 +};
 +
-+inline int AdlaMode(int requested,int eyes,double fps,bool adaptive)
++inline int AdlaMode(int eyes,double fps,bool ultimate,bool hd)
 +{
-+  if (!adaptive || eyes!=2 || requested==0) return requested;
-+  // Sequential eyes share one source interval. Exact needs multiple inferences per eye.
-+  return fps<=25.1 ? 3 : 0;
++  // At film rates one 256-wide inference or two 192-wide inferences fit.
++  if (eyes==1 && ultimate) return 4;
++  if (hd && (eyes==1 || fps<=25.1)) return 3;
++  return 0;
 +}
 +
 +inline float AdlaAspect(int width,int height,int eyes)
@@ -3547,7 +3438,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..44d4314 100644
+index 92b060b..4d5f71e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3596,7 +3487,7 @@ index 92b060b..44d4314 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,234 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,232 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -3619,18 +3510,16 @@ index 92b060b..44d4314 100644
 +    if (!m_am9) m_am9 = std::make_unique<AM9::GPU>();
 +    if (m_am9->streamId!=meta.streamId)
 +    {
-+      const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
 +      m_am9->Clear();
-+      m_am9->adaptive=settings->GetBool("videoplayer.am9adaptive");
-+      const int mode=settings->GetInt("videoplayer.am9rifemode");
-+      m_am9->lean=m_am9->adaptive && mode>=2;
-+      m_am9->projectionOnly=m_am9->lean && (mode==4 || mode==2 || meta.views==2);
++      m_am9->adaptive=true;
++      m_am9->lean=true;
++      m_am9->projectionOnly=true;
 +      m_am9->stereoRefine=meta.views==2 && m_am9->lean &&
 +                           access("/storage/.config/am9-no-stereo-refine",F_OK)!=0;
 +      m_am9->temporal=access("/storage/.config/am9-hd-temporal",F_OK)==0;
 +      m_am9->skipImport=access("/storage/.config/am9-dmabuf-no-egl",F_OK)==0;
-+      m_am9->neuralMode=mode>=3 ? 0 : std::clamp(mode,0,2);
-+      m_am9->net.allowCompute=settings->GetBool("videoplayer.am9compute");
++      m_am9->neuralMode=0;
++      m_am9->net.allowCompute=true;
 +      m_am9->refinement=-1;
 +      m_am9->streamId=meta.streamId;
 +      m_am9->ceiling=meta.quality;
@@ -3832,7 +3721,7 @@ index 92b060b..44d4314 100644
    {
      return false;
    }
-@@ -1201,7 +1439,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1437,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -3842,7 +3731,7 @@ index 92b060b..44d4314 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1564,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1562,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 
