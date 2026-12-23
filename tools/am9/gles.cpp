@@ -370,7 +370,7 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
  }
  gpu.adlaData=pack(f);
  for(int enabled:{0,1}){
-   gpu.contour=enabled!=0;
+   gpu.aligned=enabled!=0;
    frames[0].serial+=2;
    frames[1].serial+=2;
    GLuint ids[3]{};
@@ -382,12 +382,68 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
        glReadPixels((eye*w/2+141)/(p?2:1),48,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
        assert(glGetError()==GL_NO_ERROR);
        const int err=std::abs(int(pixel[0])-208);
-       std::cout<<"contour="<<enabled<<" plane="<<p<<" eye="<<eye<<" error="<<err<<std::endl;
+       std::cout<<"aligned="<<enabled<<" plane="<<p<<" eye="<<eye<<" error="<<err<<std::endl;
        assert(enabled?err<4:err>40);
      }
    }
  }
- gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.contour=false;gpu.Clear();
+ gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.aligned=false;gpu.Clear();
+}
+// The network reports no motion for a slow pan, below one of its pixels.
+// Recover it on the source pictures, for each eye separately, at every phase.
+// Two unrelated pictures must keep the vectors of the network.
+for(bool match:{true,false})
+{
+ constexpr int aw=192,w=2560,h=720;
+ const int pan[2]={7,-4};
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ auto texel=[](float x,float y){
+   return 128.f+50.f*std::sin(x*.071f+std::cos(y*.043f))+30.f*std::sin(y*.093f-x*.031f);
+ };
+ auto picture=[&](int x,int y,int eye,float t){return texel(x-pan[eye]*t+eye*400,y);};
+ for(int i=0;i<2;++i){
+   frames[i].serial=2001+2*match+i;
+   for(int p=0;p<3;++p){
+     const int s=p?2:1;
+     data[i][p].assign(w*h/s/s,128);
+     frames[i].plane[p]=data[i][p].data();
+     frames[i].stride[p]=w/s;
+   }
+   for(int y=0;y<h;++y)for(int x=0;x<w;++x)
+     data[i][0][y*w+x]=std::lround(match || !i?picture(x%(w/2),y,x/(w/2),i):texel(y*3+900,x%(w/2)*5));
+ }
+ gpu.lean=gpu.projectionOnly=gpu.aligned=true;
+ gpu.adlaWidth=aw;
+ std::vector<float> f(2*aw*aw*4);
+ for(int eye=0;eye<2;++eye)for(int y=0;y<aw/2;++y)for(int x=0;x<aw;++x)
+   f[4*(eye*aw*aw+2*aw*y+aw+x)]=.9f;
+ for(float t:{.2f,.4f,.6f,.8f}){
+   gpu.adlaData=t==.2f?pack(f):nullptr;
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,2,1,t,argv[1],ids));
+   assert(gpu.fieldAligned);
+   for(int eye=0;eye<2;++eye){
+     float vector[4]{};
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,gpu.trajectory[eye].id,0);
+     glReadPixels(gpu.trajectory[eye].w/2,gpu.trajectory[eye].h/2,1,1,GL_RGBA,GL_FLOAT,vector);
+     if(!match){
+       assert(std::hypot(vector[0],vector[1])<3.f);
+       continue;
+     }
+     assert(std::hypot(vector[0]-pan[eye],vector[1])<.3f);
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[0],0);
+     std::vector<uint8_t> row(w*4);
+     glReadPixels(0,h/2,w,1,GL_RGBA,GL_UNSIGNED_BYTE,row.data());
+     assert(glGetError()==GL_NO_ERROR);
+     double error=0;
+     for(int x=32;x<w/2-32;++x)error+=std::abs(row[4*(eye*w/2+x)]-picture(x,h/2,eye,t));
+     error/=w/2-64;
+     std::cout<<"slow pan phase="<<t<<" eye="<<eye<<" vector="<<vector[0]<<" MAE="<<error<<std::endl;
+     assert(error<1.);
+   }
+ }
+ gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.aligned=false;gpu.Clear();
 }
 // A mixed vector on a large displacement should recover its neighbour.
 // At the left border only B has a valid sample, despite A's strong mask.
