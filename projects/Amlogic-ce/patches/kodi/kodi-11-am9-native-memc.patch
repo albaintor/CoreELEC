@@ -210,10 +210,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..12cc225
+index 0000000..7bf0cb4
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,180 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Motion.h"
@@ -238,7 +238,7 @@ index 0000000..12cc225
 +  {
 +    std::vector<std::shared_ptr<AdlaFlow>> fields;
 +    std::shared_ptr<std::vector<float>> pixels;
-+    int eyes{};
++    int eyes{}, inputs{};
 +  };
 +  std::mutex mutex;
 +  std::condition_variable cv;
@@ -285,7 +285,7 @@ index 0000000..12cc225
 +        const auto begin=Clock::now();
 +        field->data.resize(job.eyes*W*H*4);
 +        int err=0;
-+        for(int eye=0;eye<job.eyes && !err;eye++)
++        for(int eye=0;eye<job.inputs && !err;eye++)
 +        {
 +          err=infer(ctx,job.pixels->data()+eye*W*H*6,raw.data(),field->phase);
 +          if(!err)PackFlow(raw.data(),field->data.data()+eye*W*H*4,W);
@@ -296,11 +296,13 @@ index 0000000..12cc225
 +          CLog::Log(LOGERROR,"AM9 RIFE ADLA error={} using Fast",err);
 +          break;
 +        }
++        if(job.inputs<job.eyes)
++          std::copy_n(field->data.data(),W*H*4,field->data.data()+W*H*4);
 +        field->ready.store(true,std::memory_order_release);
 +        sum+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
 +        if(++completed==1 || completed%120==0)
-+          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms",
-+                    completed,job.eyes,W,H,exact,sum/completed);
++          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms inputs={}",
++                    completed,job.eyes,W,H,exact,sum/completed,job.inputs);
 +      }
 +      if(!healthy)break;
 +    }
@@ -316,11 +318,14 @@ index 0000000..12cc225
 +    worker.join();
 +  }
 +  std::vector<std::shared_ptr<AdlaFlow>> Submit(const Image& a,const Image& b,int width,int h,
-+      int eyes,double next,double interval,double start,double end,uint64_t idA,uint64_t idB)
++      int eyes,double next,double interval,double start,double end,uint64_t idA,uint64_t idB,
++      bool duplicate=false)
 +  {
 +    if(!healthy)return {};
 +    Job job;
 +    job.eyes=eyes;
++    // Share flow only when both endpoints were packed from one decoded view.
++    job.inputs=duplicate && eyes==2 ? 1 : eyes;
 +    // Use the same timestamps as the codec, including rounded Matroska PTS.
 +    for(double t=next;Due(t,end) && job.fields.size()<6;t+=interval)
 +    {
@@ -336,7 +341,7 @@ index 0000000..12cc225
 +    if(job.fields.empty())return {};
 +    auto result=job.fields;
 +    const size_t plane=size_t(W)*H*3;
-+    job.pixels=std::make_shared<std::vector<float>>(plane*2*eyes);
++    job.pixels=std::make_shared<std::vector<float>>(plane*2*job.inputs);
 +    const bool reuse=previous && previousId==idA && previous->size()==job.pixels->size();
 +    const int w=width/eyes;
 +    const float ratio=AdlaAspect(width,h,eyes);
@@ -346,7 +351,7 @@ index 0000000..12cc225
 +    const int dx=std::max(0,int(w/(W*fitX)*.25f));
 +    const int dy=std::max(0,int(h/(H*fitY)*.25f));
 +    float* dest=job.pixels->data();
-+    for(int eye=0;eye<eyes;eye++)for(auto* img:{&a,&b})
++    for(int eye=0;eye<job.inputs;eye++)for(auto* img:{&a,&b})
 +    {
 +      if(img==&a && reuse)
 +      {
@@ -391,10 +396,10 @@ index 0000000..12cc225
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..e744d58
+index 0000000..8df0e58
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,603 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -440,7 +445,7 @@ index 0000000..e744d58
 +  VideoPicture a{}, b{};
 +  double next{}, interval{}, source{};
 +  int level{}, eyes{1};
-+  bool reverse{}, drain{}, ended{}, failed{}, pending{};
++  bool reverse{}, drain{}, ended{}, pending{};
 +  static constexpr int64_t NO_TIME=std::numeric_limits<int64_t>::min();
 +
 +  bool Allocate(VideoPicture& p)
@@ -519,15 +524,16 @@ index 0000000..e744d58
 +                      frame.views[view[e]].planes[c]+y*pitch,len);
 +    }
 +    p.videoBuffer->SyncEnd();
-+    if (view[0]==view[1]) ++baseOnly;
++    p.am9.duplicateView=view[0]==view[1];
++    if (p.am9.duplicateView) ++baseOnly;
 +    else ++stereoPairs;
 +    if (baseOnly+stereoPairs==1 || (stereoPairs==1 && view[0]!=view[1]) ||
 +        (baseOnly+stereoPairs)%120==0)
 +      CLog::Log(LOGINFO,"AM9 MEMC MVC packed {}x{} stereo={} baseOnly={} pts={:.0f}",
 +                2*w,h,stereoPairs,baseOnly,p.pts);
 +    if (baseOnly+stereoPairs==1 || (baseOnly+stereoPairs)%120==0)
-+      CLog::Log(LOGINFO,"AM9 MEMC MVC NAL subsetSPS={} slices20={} rejected20={} lastError={}",
-+                stereo.subsets,stereo.extensions,stereo.rejected,stereo.lastError);
++      CLog::Log(LOGINFO,"AM9 MEMC MVC NAL subsetSPS={} slices20={} rejected20={} lastError={} types=0x{:08x}",
++                stereo.subsets,stereo.extensions,stereo.rejected,stereo.lastError,stereo.nalMask);
 +    return VC_PICTURE;
 +  }
 +
@@ -640,7 +646,6 @@ index 0000000..e744d58
 +    if (softwareFailed) return VC_ERROR;
 +    if (vpu) return Capture();
 +    if (software) return software->GetPicture(&b);
-+    if (failed) return VC_EOF;
 +    if (drain && !ended)
 +    {
 +      if (!stereo.End()) return VC_ERROR;
@@ -767,7 +772,7 @@ index 0000000..e744d58
 +    b.Reset();
 +    pair={};
 +    fields.clear();
-+    failed=drain=ended=pending=false;
++    drain=ended=pending=false;
 +    submitted=false;
 +    nextMVC=DVD_NOPTS_VALUE;
 +    mvcStart={};
@@ -786,8 +791,9 @@ index 0000000..e744d58
 +      pair={};
 +      fields.clear();
 +      vpu.reset();
-+      failed=drain=ended=pending=false;
++      drain=ended=pending=false;
 +      softwareFailed=!Open(original,originalOptions);
++      mvcPackets=0;
 +      CLog::Log(softwareFailed?LOGERROR:LOGINFO,"AM9 MEMC software reopen mvc={} success={}",mvc,!softwareFailed);
 +      if (!softwareFailed)
 +      {
@@ -832,10 +838,14 @@ index 0000000..e744d58
 +    if (ended) Reset();
 +    if (nextMVC==DVD_NOPTS_VALUE && packet.iSize>0)
 +      nextMVC=packet.pts!=DVD_NOPTS_VALUE ? packet.pts : packet.dts;
-+    if (packet.iSize>0)
-+      failed=!stereo.Feed(packet.pData,packet.iSize,
-+                         packet.pts==DVD_NOPTS_VALUE?NO_TIME:std::llround(packet.pts));
-+    if (failed) CLog::Log(LOGERROR,"AM9 MEMC MVC feed failed size={} pts={:.0f}",packet.iSize,packet.pts);
++    if (packet.iSize>0 && ++mvcPackets==1)
++      CLog::Log(LOGINFO,"AM9 MEMC MVC software packet bytes={} extraLayer={} sideData={}",
++                packet.iSize,packet.elSize,packet.iSideDataElems);
++    // A bad access unit is not EOF. Keep draining pictures already decoded.
++    if (packet.iSize>0 && !stereo.Feed(packet.pData,packet.iSize,
++                         packet.pts==DVD_NOPTS_VALUE?NO_TIME:std::llround(packet.pts)))
++      CLog::Log(LOGERROR,"AM9 MEMC MVC feed failed size={} pts={:.0f} queued={}",
++                packet.iSize,packet.pts,stereo.ready.size());
 +    return true;
 +  }
 +
@@ -923,7 +933,8 @@ index 0000000..e744d58
 +      pair.futureId=serial.fetch_add(1);
 +      pair.useAdla=bool(adla);
 +      if(adla && !cut)
-+        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts,currentId,pair.futureId);
++        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts,currentId,pair.futureId,
++                            a.am9.duplicateView && b.am9.duplicateView);
 +      b.videoBuffer->SyncEnd();
 +      a.videoBuffer->SyncEnd();
 +      b.videoBuffer->Acquire();
@@ -1123,10 +1134,10 @@ index 0000000..2b9c0e4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
 new file mode 100644
-index 0000000..4525f7a
+index 0000000..8e308ce
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,189 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "edge264/edge264mvc.h"
@@ -1217,6 +1228,7 @@ index 0000000..4525f7a
 +  }
 +  bool Send(const uint8_t* p,size_t n,int64_t pts)
 +  {
++    nalMask|=uint32_t{1}<<(p[0]&31);
 +    int r;
 +    do
 +    {
@@ -1236,6 +1248,7 @@ index 0000000..4525f7a
 +    return true;
 +  }
 +public:
++  uint32_t nalMask{};
 +  unsigned subsets{},extensions{},rejected{};
 +  int lastError{};
 +  std::deque<Edge264MvcFrame> ready;
@@ -1595,7 +1608,7 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..5741cea 100644
+index 8e15f89..2d6665c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -42,8 +42,22 @@ struct DoviRpu
@@ -1607,7 +1620,7 @@ index 8e15f89..5741cea 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
-+  bool useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
++  bool duplicateView{}, useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{};
 +  bool cut{};
@@ -1702,7 +1715,7 @@ index 322c2a5..fb307e9 100644
    }
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
-index 1d4f89f..cacf8c5 100644
+index 1d4f89f..647e317 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 @@ -9,6 +9,7 @@
@@ -1727,7 +1740,30 @@ index 1d4f89f..cacf8c5 100644
    m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
    m_rewindStalled = false;
    m_packets.clear();
-@@ -813,7 +821,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+@@ -726,11 +734,18 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+
+   if (decoderState == CDVDVideoCodec::VC_REOPEN)
+   {
+-    while (!m_packets.empty())
++    if (m_pVideoCodec->IsAM9Memc())
+     {
+-      auto msg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(m_packets.front().message);
+-      m_packets.pop_front();
+-      SendMessage(msg, 10);
++      // Priority packets bypass both WAIT_SYNC and the drain between MEMC outputs.
++      // PutBack prepends, so restore the saved decode order from newest to oldest.
++      CLog::Log(LOGINFO, "AM9 MEMC paced replay packets={}", m_packets.size());
++      for (auto it = m_packets.rbegin(); it != m_packets.rend(); ++it)
++        SendMessageBack(it->message);
++    }
++    else
++    {
++      for (const auto& packet : m_packets)
++        SendMessage(packet.message, 10);
+     }
+
+     m_pVideoCodec->Reopen();
+@@ -813,7 +828,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
      }
 
      // set stereo mode if not set by decoder
@@ -1736,7 +1772,7 @@ index 1d4f89f..cacf8c5 100644
      {
        std::string stereoMode;
        switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))
-@@ -1010,9 +1018,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
+@@ -1010,9 +1025,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
  {
    m_bAbortOutput = false;
 
@@ -2036,10 +2072,10 @@ index 0000000..9aa2a43
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..6bee94a
+index 0000000..2a32740
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,952 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -2175,7 +2211,8 @@ index 0000000..6bee94a
 +  std::string error;
 +  bool failed{},rifeReady{},reportedPrior{};
 +  GLenum prior{};
-+  uint64_t lastId{};
++  uint64_t lastId{}, leftOutput{}, eyeReuse{};
++  GLuint packedIds[3]{};
 +  uint64_t windowId{},streamId{};
 +  int ceiling{4};
 +  static int NextLevel(int quality,double target,double display,double elapsed,
@@ -2232,6 +2269,7 @@ index 0000000..6bee94a
 +    fbo=0;keys[0]=keys[1]=keys[2]=fieldA=fieldB=0;
 +    nextSlot=0;cachedPhase=-1.0f;
 +    failed=rifeReady=reportedPrior=false;
++    leftOutput=eyeReuse=0;
 +    lastId=count=total=late=0;
 +    maxGap=0;
 +    start=last=0;
@@ -3413,7 +3451,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..f223875 100644
+index 92b060b..44d4314 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3462,7 +3500,7 @@ index 92b060b..f223875 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,216 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,234 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -3540,10 +3578,28 @@ index 92b060b..f223875 100644
 +    GLuint ids[3]{};
 +    auto render = [&](int quality)
 +    {
++      // Both eye passes sample the same packed YUV output with different UVs.
++      const auto view=meta.views==2 ? CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView()
++                                    : RenderStereoView::OFF;
++      const bool reuse=view==RenderStereoView::RIGHT && meta.outputId &&
++                       m_am9->leftOutput==meta.outputId;
++      m_am9->leftOutput=0;
++      if (reuse)
++      {
++        std::copy_n(m_am9->packedIds,3,ids);
++        ++m_am9->eyeReuse;
++        m_am9->adlaData=nullptr;
++        return true;
++      }
 +      const bool ok=m_am9->Render(frame(slot.videoBuffer,meta.currentId),frame(meta.future.get(),meta.futureId),
 +                           slot.image.width,slot.image.height,meta.views,quality,meta.phase,
 +                           "/usr/share/kodi/am9/flownet.bin",ids);
 +      m_am9->adlaData=nullptr;
++      if (ok && view==RenderStereoView::LEFT)
++      {
++        std::copy_n(ids,3,m_am9->packedIds);
++        m_am9->leftOutput=meta.outputId;
++      }
 +      if (m_am9->prior && !m_am9->reportedPrior)
 +      {
 +        CLog::Log(LOGWARNING,"AM9 GLES pre-existing GL error {} before MEMC",m_am9->prior);
@@ -3597,7 +3653,7 @@ index 92b060b..f223875 100644
 +                      double(produced)/seconds,produced-g.total,display);
 +            if(meta.useAdla)
 +            {
-+              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={} historyPairs={}",g.used,g.missed,g.historyPairs);
++              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={} historyPairs={} eyeReuse={}",g.used,g.missed,g.historyPairs,g.eyeReuse);
 +              if(g.dma.imported || g.dma.copied)
 +                CLog::Log(LOGINFO,"AM9 GLES DMA-BUF imported={} uploaded={} disabled={} reused={} retry={}",
 +                          g.dma.imported,g.dma.copied,g.dma.disabled || g.skipImport,g.dma.reused,g.dma.reuseFailed);
@@ -3680,7 +3736,7 @@ index 92b060b..f223875 100644
    {
      return false;
    }
-@@ -1201,7 +1421,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1439,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -3690,7 +3746,7 @@ index 92b060b..f223875 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1546,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1564,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 
