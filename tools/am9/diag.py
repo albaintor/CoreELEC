@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Diagnostic du decodeur MVC de l'AM9 Pro, a lancer pendant la lecture d'un film 3D.
 
-Aucun reglage n'est conserve : tout est remis en etat a la fin, meme apres Ctrl-C.
-Usage : python3 diag.py [--sans-priorites]
+Sans option, le decodeur n'est pas modifie. Avec --essais, deux reglages du decodeur
+H.264 recent sont essayes en direct puis retires. Au pire le film se fige : le relancer
+reinitialise le decodeur.
+Usage : python3 diag.py [--essais]
 """
 import os
 import re
@@ -17,9 +19,15 @@ REPORT = ROOT + "/storage/am9-diag.txt"
 HDMI = "/sys/class/amhdmitx/amhdmitx0/"
 DDR = "/sys/class/aml_ddr/"
 MVC = "/sys/module/amvdec_h264mvc/parameters/"
-VDEC, MALI, VGE, NNA = 8, 12, 13, 18
-TRACE_SECONDS = float(os.environ.get("AM9_TRACE", "3"))
-RATE_SECONDS = float(os.environ.get("AM9_RATE", "8"))
+DEBUG = "/sys/class/vdec/debug"
+SECONDS = float(os.environ.get("AM9_SECONDS", "4"))
+POWER_CTL_VLD, IQIDCT_CONTROL = 0x0C08, 0x0E0E
+REGISTERS = {
+    "POWER_CTL_VLD": POWER_CTL_VLD, "IQIDCT_CONTROL": IQIDCT_CONTROL,
+    "DCAC_DDR_BYTE64_CTL": 0x0E1D, "MDEC_PIC_DC_CTRL": 0x098E, "MDEC_PIC_DC_MUX_CTRL": 0x098D,
+    "MDEC_PIC_DC_THRESH": 0x09B8, "MC_CTRL1": 0x090B, "GCLK_EN": 0x0983, "DOS_GCLK_EN0": 0x3F01,
+    "DOS_VDEC_MCRCC_STALL_CTRL": 0x3F40, "VLD_DECODE_CONTROL": 0x0C18,
+}
 lines = []
 
 
@@ -56,31 +64,6 @@ def frame_count():
     return None
 
 
-def rate(seconds):
-    first, start = frame_count(), time.monotonic()
-    time.sleep(seconds)
-    last, end = frame_count(), time.monotonic()
-    if first is None or last is None or last < first:
-        return None
-    return (last - first) / (end - start)
-
-
-def priorities():
-    table = {}
-    for line in (read(DDR + "priority", "") or "").splitlines():
-        found = re.match(r"\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$", line)
-        if found and found.group(3) != "N/A" and found.group(5) != "N/A":
-            table[int(found.group(1))] = (found.group(2), int(found.group(3), 16),
-                                          int(found.group(5), 16))
-    return table
-
-
-def set_priority(port, w, r):
-    if w == r:
-        return write(DDR + "priority", f"{port} {w:x}")
-    return write(DDR + "priority", f"{port} {w:x} w") and write(DDR + "priority", f"{port} {r:x} r")
-
-
 def hdmi():
     say("== HDMI")
     say("modes : " + " ".join((read(HDMI + "disp_cap", "illisible") or "").split()))
@@ -92,188 +75,193 @@ def hdmi():
     known = {111: "1080p48", 112: "1080p48 21:9", 114: "2160p48", 116: "2160p48 21:9"}
     offered = [name for vic, name in known.items() if vic in vics]
     say("VIC annonces : " + (" ".join(map(str, sorted(vics))) or "non trouves"))
-    say("48 Hz annonce par le projecteur : " + (", ".join(offered) or "NON"))
-    say(edid.strip())
+    say("48 Hz annonce : " + (", ".join(offered) or "NON"))
+    sink = re.search(r"Rx Product Name:\s*(.+)", edid)
+    say("appareil HDMI : " + (sink.group(1).strip() if sink else "inconnu"))
 
 
-def trace():
-    """Horodate chaque vue sortie, chaque retour de Kodi et chaque recyclage."""
-    say("== Chronologie du decodeur")
-    old = (read(MVC + "dbg_mode") or "").strip()
-    printk = (read("/proc/sys/kernel/printk") or "").split()
-    if not old:
-        say("parametres du module amvdec_h264mvc introuvables")
-        return
-    events = []
-    try:
-        log = os.open(ROOT + "/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
-    except OSError as error:
-        say(f"journal du noyau illisible : {error}")
-        return
-    try:
-        os.lseek(log, 0, os.SEEK_END)
-        if printk:
+class Kernel:
+    """Messages du noyau posterieurs a l'ouverture, avec leur horodatage en ms."""
+
+    def __init__(self):
+        self.log = os.open(ROOT + "/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+        os.lseek(self.log, 0, os.SEEK_END)
+        self.printk = (read("/proc/sys/kernel/printk") or "").split()
+        if self.printk:
             write("/proc/sys/kernel/printk", "1")  # pas de copie sur le port serie
-        write(MVC + "dbg_mode", 0x301)
-        end = time.monotonic() + TRACE_SECONDS
+
+    def close(self):
+        if self.printk:
+            write("/proc/sys/kernel/printk", self.printk[0])
+        os.close(self.log)
+
+    def messages(self, seconds):
+        end = time.monotonic() + seconds
         while time.monotonic() < end:
             try:
-                record = os.read(log, 8192).decode(errors="replace")
+                record = os.read(self.log, 8192).decode(errors="replace")
             except BlockingIOError:
                 time.sleep(0.005)
                 continue
             except BrokenPipeError:  # messages perdus, reprendre au suivant
-                events.append((None, "perte"))
-                continue
-            if not record:
-                time.sleep(0.005)
+                yield None, ""
                 continue
             head, _, text = record.partition(";")
             fields = head.split(",")
-            if len(fields) < 3 or not fields[2].isdigit():
-                continue
-            at = int(fields[2]) / 1000.0
-            shown = re.search(r"frame ready - View : (\d+)", text)
-            if shown:
-                events.append((at, "D" + shown.group(1)))
-            elif "valid: dirty_frame_num is @@@" in text:
-                events.append((at, "P"))
-            elif "round 0:" in text:
-                events.append((at, "R0"))
-            elif "round 1:" in text:
-                events.append((at, "R1"))
-    finally:
-        write(MVC + "dbg_mode", old)
-        if printk:
-            write("/proc/sys/kernel/printk", printk[0])
-        os.close(log)
+            if len(fields) > 2 and fields[2].isdigit():
+                yield int(fields[2]) / 1000.0, text
 
-    lost = sum(1 for at, _ in events if at is None)
-    events = [e for e in events if e[0] is not None]
-    count = {k: sum(1 for _, n in events if n == k) for k in ("D0", "D1", "P", "R0", "R1")}
-    say(f"evenements : {count} pertes={lost}")
-    if count["D0"] < 5:
-        say("trop peu d'images : le film doit etre en lecture, en 3D, sans pause")
-        return
+    def register(self, address):
+        if not write(DEBUG, f"rd {address:x}"):
+            return None
+        for _, text in self.messages(0.5):
+            found = re.search(r"READ_VREG\(0x([0-9a-f]+)\) = 0x([0-9a-f]+)", text)
+            if found and int(found.group(1), 16) == address:
+                return int(found.group(2), 16)
+        return None
 
-    def gaps(first, second):
-        out, pending = [], None
-        for at, name in events:
-            if name == second and pending is not None:
-                out.append(at - pending)
-                pending = None
-            if name == first:
-                pending = at
+    def events(self, seconds):
+        """D = vue decodee, P = paire rendue par Kodi, R = vue recyclee."""
+        old = (read(MVC + "dbg_mode") or "").strip()
+        out = []
+        if not old:
+            return out
+        try:
+            write(MVC + "dbg_mode", 0x301)
+            for at, text in self.messages(seconds):
+                shown = re.search(r"frame ready - View : (\d+)", text)
+                if at is None:
+                    out.append((None, "perte"))
+                elif shown:
+                    out.append((at, "D" + shown.group(1)))
+                elif "valid: dirty_frame_num is @@@" in text:
+                    out.append((at, "P"))
+                elif "round 0:" in text:
+                    out.append((at, "R0"))
+                elif "round 1:" in text:
+                    out.append((at, "R1"))
+        finally:
+            write(MVC + "dbg_mode", old)
         return out
 
-    for first, second, text in (("D0", "D0", "entre deux paires sorties"),
-                                ("D0", "D1", "vue 0 -> vue 1"),
-                                ("D1", "D0", "vue 1 -> vue 0 suivante"),
-                                ("D1", "P", "paire sortie -> rendue par Kodi"),
-                                ("P", "R0", "rendue -> vue 0 recyclee"),
-                                ("R0", "R1", "vue 0 -> vue 1 recyclee"),
-                                ("R1", "D0", "vue 1 recyclee -> paire suivante")):
-        g = gaps(first, second)
-        if g:
-            g.sort()
-            say(f"  {text:34s} mediane={statistics.median(g):6.1f} ms  "
-                f"min={g[0]:6.1f}  max={g[-1]:6.1f}  n={len(g)}")
-    # Une paire rendue mais pas encore recyclee manque au decodeur.
-    waiting, worst, area, last = 0, 0, 0.0, None
-    for at, name in events:
-        if last is not None:
-            area += waiting * (at - last)
-        last = at
-        if name == "P":
-            waiting += 1
-        elif name == "R1" and waiting:
-            waiting -= 1
-        worst = max(worst, waiting)
-    say(f"  paires en attente de recyclage     moyenne="
-        f"{area / max(1.0, events[-1][0] - events[0][0]):.2f}  max={worst}")
-    start = events[0][0]
-    say("  debut : " + " ".join(f"{n}@{a - start:.1f}" for a, n in events[:60]))
+
+def clocks():
+    say("== Horloges mesurees")
+    for path in ("/sys/kernel/debug/meson-clk-msr/measure_summary", "/dev/measure_summary"):
+        text = read(path)
+        if text:
+            break
+    wanted = [l.strip() for l in (text or "").splitlines() if re.search(r"vdec|mali_clk|nna|npu|ddr", l)]
+    for line in wanted or ["mesure indisponible"]:
+        say("  " + line)
+    for line in (read("/sys/kernel/debug/clk/clk_summary", "") or "").splitlines():
+        if "vdec" in line:
+            say("  " + " ".join(line.split()))
 
 
-def compare():
-    """Alterne les reglages, car le debit depend aussi de la scene."""
-    say("== Priorites memoire")
-    table = priorities()
-    if VDEC not in table:
-        say("priorites non lisibles")
-        return
-    say("  " + "  ".join(f"{name}={w:x}/{r:x}" for name, w, r in table.values()))
-    setups = {
-        "origine": {},
-        "VDEC prioritaire": {VDEC: 0xF},
-        "VDEC prioritaire, NPU/GPU/GE2D bas": {VDEC: 0xF, NNA: 0, MALI: 0, VGE: 0},
-    }
-    results = {name: [] for name in setups}
+def registers(kernel):
+    say("== Registres")
+    for name, address in REGISTERS.items():
+        value = kernel.register(address)
+        say(f"  {name:26s} " + ("illisible" if value is None else f"{value:#010x}"))
+    # Le cache des references change a chaque image s'il est pilote par le micro-code.
+    samples = [tuple(kernel.register(a) for a in (0x0980, 0x0981, 0x0982)) for _ in range(12)]
+    say("  MCRCC_CTL1/2/3 : " + " ".join(
+        "/".join("?" if v is None else f"{v:x}" for v in t) for t in dict.fromkeys(samples)))
 
-    def apply(changes):
-        for port, (_, w, r) in table.items():
-            if port in (VDEC, MALI, VGE, NNA):
-                set_priority(port, *((changes[port],) * 2 if port in changes else (w, r)))
 
+def decoding(events):
+    """Duree entre deux vues sorties : le temps de decodage quand Kodi attend."""
+    views = [(at, name) for at, name in events if at is not None and name[0] == "D"]
+    return sorted(b[0] - a[0] for a, b in zip(views, views[1:]))
+
+
+def summary(events):
+    times = decoding(events)
+    if len(times) < 10:
+        return None
+    pick = lambda share: times[int(share * (len(times) - 1))]
+    return (f"{500.0 / statistics.mean(times):6.2f} paires/s  par vue : moyenne="
+            f"{statistics.mean(times):5.1f} ms  10%={pick(.1):5.1f}  mediane={pick(.5):5.1f}  90%={pick(.9):5.1f}")
+
+
+def timeline(kernel):
+    say("== Chronologie du decodeur")
+    events = kernel.events(SECONDS)
+    text = summary(events)
+    if text is None:
+        say("  trop peu d'images : le film doit etre en lecture, en 3D, sans pause")
+        return False
+    say("  " + text)
+    shown = [(at, n) for at, n in events if at is not None and n[0] == "D"][:60]
+    say("  vues : " + " ".join(f"{b[0] - a[0]:.0f}" for a, b in zip(shown, shown[1:])))
+    return True
+
+
+def trial(kernel, label, address, bit):
+    """Retire un bit par alternance, car le debit depend aussi de la scene."""
+    def assign(on):
+        # Le micro-code peut modifier le reste du registre : relire avant d'ecrire.
+        now = kernel.register(address)
+        if now is not None:
+            write(DEBUG, f"wr {address:x} {now | bit if on else now & ~bit:x}")
+        return kernel.register(address)
+
+    original = kernel.register(address)
+    if original is None or not original & bit:
+        say(f"  {label} : " + ("registre illisible" if original is None else "deja en place"))
+        return True
+    alive = True
     try:
-        for turn in range(3):
-            for name, changes in setups.items():
-                apply(changes)
-                if turn == 0 and changes:
-                    now = priorities()
-                    say(f"  relu avec {name} : " + "  ".join(
-                        f"{now[p][0]}={now[p][1]:x}/{now[p][2]:x}" for p in changes if p in now))
-                time.sleep(1)
-                value = rate(RATE_SECONDS)
-                if value is None:
-                    say("  lecture interrompue")
-                    return
-                results[name].append(value)
-                usage = (read(DDR + "bandwidth", "") or "").strip().splitlines()
-                say(f"  {name:36s} {value:6.2f} paires/s  "
-                    f"{next((u for u in usage if 'Total' in u), '')}")
+        for on in (True, False) * 3:
+            now = assign(on)
+            text = summary(kernel.events(SECONDS))
+            ignored = now is not None and bool(now & bit) != on
+            say(f"  {'origine' if on else label:28s} " + (text or "DECODEUR ARRETE")
+                + ("  (ecriture sans effet)" if ignored else ""))
+            if text is None:
+                alive = False
+                break
     finally:
-        apply({})
-        restored = priorities()
-        say("  priorites d'origine " + ("restaurees" if all(
-            restored.get(p) == v for p, v in table.items()) else "NON restaurees, redemarrer la box"))
-        for name, values in results.items():
-            if values:
-                say(f"  => {name:36s} moyenne {statistics.mean(values):6.2f} paires/s")
+        assign(True)
+    if not alive:
+        say("  relancer le film, qui reinitialise le decodeur")
+    return alive
 
 
 def main():
     for number in (signal.SIGTERM, signal.SIGHUP):  # session SSH fermee comprise
         signal.signal(number, lambda *_: sys.exit(1))
-    say("AM9 diag " + time.strftime("%Y-%m-%d %H:%M:%S"))
-    mode = (read(DDR + "mode", "") or "").strip()[:1]
+    say("AM9 diag version 2 " + time.strftime("%Y-%m-%d %H:%M:%S"))
+    kernel = None
     try:
         hdmi()
         if frame_count() is None:
             say("Aucun film 3D MVC en lecture : relancer pendant un film pour la suite.")
             return
-        if mode and mode != "1":
-            write(DDR + "mode", 1)
         say("== Decodeur")
         say("  horloge " + " ".join((read("/sys/class/vdec/clock_level", "?") or "?").split()))
-        for name in ("dynamic_buf_num_margin", "view_mode", "drop_thread_hold", "drop_rate"):
-            say(f"  {name}={(read(MVC + name, '?') or '?').strip()}")
-        governor = read("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "?") or "?"
-        say(f"  processeur {governor.strip()}")
-        trace()
-        if "--sans-priorites" not in sys.argv:
-            compare()
+        usage = (read(DDR + "bandwidth", "") or "").splitlines()
+        say("  memoire " + next((u for u in usage if "Total" in u), "non mesuree"))
+        clocks()
+        kernel = Kernel()
+        registers(kernel)
+        if timeline(kernel) and "--essais" in sys.argv:
+            say("== Essais (environ une minute)")
+            if trial(kernel, "CABAC 2 bits par cycle", POWER_CTL_VLD, 1 << 10):
+                trial(kernel, "cache de lecture DCAC", IQIDCT_CONTROL, 1 << 16)
+            say("  valeurs d'origine remises")
         say("== Etat final")
         say((read("/sys/class/vdec/vdec_status", "") or "").strip())
     except KeyboardInterrupt:
         say("interrompu")
     finally:
-        if mode and mode != "1":
-            write(DDR + "mode", mode)
+        if kernel:
+            kernel.close()
         try:
             with open(REPORT, "w") as f:
                 f.write("\n".join(lines) + "\n")
-            print("\nRapport : " + REPORT)
+            print("\n=== FIN. Tout copier jusqu'ici, ou envoyer " + REPORT)
         except OSError as error:
             print(f"rapport non enregistre : {error}")
 
