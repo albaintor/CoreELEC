@@ -340,6 +340,55 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
  }
  gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=false;gpu.Clear();
 }
+// A moving rectangle in each eye. One flow column mixes foreground
+// and background at the leading edge. The two eyes move oppositely.
+{
+ constexpr int aw=192,w=768,h=192;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ for(int i=0;i<2;++i){
+   frames[i].serial=1801+i;
+   for(int p=0;p<3;++p){
+     const int s=p?2:1;
+     data[i][p].assign(w*h/s/s,32);
+     frames[i].plane[p]=data[i][p].data();
+     frames[i].stride[p]=w/s;
+     for(int eye=0;eye<2;++eye){
+       const int left=eye*w/2+112+48*(eye?1-i:i);
+       for(int y=32/s;y<160/s;++y)
+         std::fill_n(&data[i][p][y*w/s+left/s],112/s,208);
+     }
+   }
+ }
+ gpu.lean=gpu.projectionOnly=true;
+ gpu.adlaWidth=aw;
+ std::vector<float> f(2*aw*aw*4);
+ for(int eye=0;eye<2;++eye)for(int y=0;y<aw/2;++y)for(int x=0;x<aw;++x){
+   auto v=&f[4*(eye*aw*aw+2*aw*y+x)];
+   if(x>=68 && x<124 && y>=16 && y<80)v[2]=(eye?-1:1)*(x==70?12.f:24.f);
+   v[aw*4]=.5f;
+ }
+ gpu.adlaData=pack(f);
+ for(int enabled:{0,1}){
+   gpu.contour=enabled!=0;
+   frames[0].serial+=2;
+   frames[1].serial+=2;
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,2,1,.5f,argv[1],ids));
+   for(int p=0;p<3;++p){
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);
+     for(int eye=0;eye<2;++eye){
+       uint8_t pixel[4]{};
+       glReadPixels((eye*w/2+141)/(p?2:1),48,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
+       assert(glGetError()==GL_NO_ERROR);
+       const int err=std::abs(int(pixel[0])-208);
+       std::cout<<"contour="<<enabled<<" plane="<<p<<" eye="<<eye<<" error="<<err<<std::endl;
+       assert(enabled?err<4:err>40);
+     }
+   }
+ }
+ gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.contour=false;gpu.Clear();
+}
 // A mixed vector on a large displacement should recover its neighbour.
 // At the left border only B has a valid sample, despite A's strong mask.
 {
