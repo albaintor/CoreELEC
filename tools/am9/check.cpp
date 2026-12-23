@@ -16,6 +16,32 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  assert(!AM9::WantsDouble(0,true) && AM9::WantsDouble(1,false));
+  assert(AM9::WantsDouble(2,true) && !AM9::WantsDouble(2,false));
+  assert(!AM9::FilmRate(25.) && !AM9::FilmRate(29.97));
+  assert(AM9::FilmPhase(.4f,0)==.4f);
+  assert(AM9::FilmPhase(.2f,4)==.25f && AM9::FilmPhase(.8f,4)==.75f);
+  for(double rate:{24000.0/1001,24.0})
+  {
+    assert(AM9::FilmRate(rate));
+    const double interval=1e6/rate;
+    unsigned repeats=0,warps=0;
+    int previous=-1;
+    for(int tick=0;tick<6000;++tick)
+    {
+      const int pair=tick*2/5;
+      const double a=std::round(pair*interval/1000.)*1000.;
+      const double b=std::round((pair+1)*interval/1000.)*1000.;
+      const float phase=AM9::FilmPhase(AM9::MVCPhase(tick*1e6/AM9::Target(rate),a,b-a),2);
+      const int sample=pair*2+int(2*phase);
+      assert(sample==(4*tick+2)/5);
+      if(sample==previous){assert(phase==0.f);++repeats;}
+      if(phase==.5f)++warps;
+      previous=sample;
+    }
+    assert(warps==2400 && repeats==1200);
+    std::cout<<"2x-repeat "<<rate<<" 6000 ticks, "<<warps<<" warps, "<<repeats<<" repeats\n";
+  }
   {
     using HDMI=AM9::Hdmi3D;
     using Mode=HDMI::Mode;

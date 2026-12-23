@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..341d37f 100644
+index a3b7215..2739455 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,62 @@ msgstr ""
+@@ -26264,3 +26264,66 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -47,8 +47,12 @@ index a3b7215..341d37f 100644
 +msgid "Double source frame rate (2x)"
 +msgstr ""
 +
++msgctxt "#39865"
++msgid "Automatic (2x for 3D, 60 fps for 2D)"
++msgstr ""
++
 +msgctxt "#39861"
-+msgid "Choose one interpolated frame per source interval (47.952/48/50/59.94/60 fps) when the HDMI display supports the matching refresh rate. Otherwise use the standard 60 fps mode. Applies to MEMC 2D and 3D on the next playback."
++msgid "Double the source rate when HDMI allows it. For 23.976/24 fps films without a matching HDMI mode, repeat one frame in four at 59.94/60 Hz. Other unsupported rates use standard interpolation. Applies on next playback."
 +msgstr ""
 +
 +#. MEMC notification. {0} is a refresh rate in Hz
@@ -66,10 +70,10 @@ index a3b7215..341d37f 100644
 +msgid "Enable refresh rate adjustment to use {0:.3f} Hz"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..5cfd789 100755
+index 62710ba..7375798 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,45 @@
+@@ -47,6 +47,46 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -103,9 +107,10 @@ index 62710ba..5cfd789 100755
 +        </setting>
 +        <setting id="videoplayer.am9memccadence" type="integer" label="39858" help="39861">
 +          <level>1</level>
-+          <default>0</default>
++          <default>2</default>
 +          <constraints>
 +            <options>
++              <option label="39865">2</option>
 +              <option label="39859">0</option>
 +              <option label="39860">1</option>
 +            </options>
@@ -409,10 +414,10 @@ index 0000000..5c02d5a
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
 new file mode 100644
-index 0000000..03470db
+index 0000000..4620eb3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,106 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +
@@ -472,6 +477,7 @@ index 0000000..03470db
 +{
 +  double fps;
 +  bool doubled;
++  bool repeatFilm;
 +};
 +
 +// The doubled mode falls back to 60 Hz when it cannot be displayed. Return
@@ -486,10 +492,10 @@ index 0000000..03470db
 +  return FindCadenceResolution(target,false)!=RES_INVALID?39863:39862;
 +}
 +
-+inline CadenceChoice PlaybackCadence(double source)
++inline CadenceChoice PlaybackCadence(double source,bool stereo)
 +{
 +  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
-+  const bool requested=settings->GetInt("videoplayer.am9memccadence")==1;
++  const bool requested=WantsDouble(settings->GetInt("videoplayer.am9memccadence"),stereo);
 +  if(requested)
 +  {
 +    const double target=Target(source,true);
@@ -497,9 +503,15 @@ index 0000000..03470db
 +    const bool adjust=settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE)
 +                         !=ADJUST_REFRESHRATE_OFF;
 +    if(adjust?FindCadenceResolution(target)!=RES_INVALID:CadenceMatch(gfx.GetFPS(),target))
-+      return {target,true};
++      return {target,true,false};
++    // Keep the 60 Hz transport and the original PTS. With refresh
++    // switching disabled, only repeat on an already matching display.
++    const double transport=Target(source);
++    if(FilmRate(source) && (adjust?FindCadenceResolution(transport)!=RES_INVALID:
++                                   CadenceMatch(gfx.GetFPS(),transport)))
++      return {transport,false,true};
 +  }
-+  return {Target(source),false};
++  return {Target(source),false,false};
 +}
 +
 +inline RESOLUTION SelectCadenceResolution(float target,int width,int height,bool stereo,bool doubled)
@@ -514,10 +526,10 @@ index 0000000..03470db
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..01365ca
+index 0000000..46b87c4
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,847 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -554,7 +566,7 @@ index 0000000..01365ca
 +  CDVDStreamInfo original;
 +  CDVDCodecOptions originalOptions;
 +  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, hdmi3D{};
-+  bool mvc{}, doubleRate{}, retrySoftware{}, softwareFailed{}, submitted{};
++  bool mvc{}, doubleRate{}, repeatFilm{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{}, prepUs{}, syncUs{};
 +  unsigned prepCount{}, captureMisses{}, captureStarved{};
@@ -904,7 +916,7 @@ index 0000000..01365ca
 +  {
 +    if(!ClockedMVC())return;
 +    p.am9.pacedMVC=true;
-+    p.am9.doubleRate=doubleRate;
++    p.am9.doubleRate=doubleRate || repeatFilm;
 +    p.am9.targetFps=double(DVD_TIME_BASE)/interval;
 +    p.am9.streamId=streamId;
 +    p.am9.outputId=++outputId;
@@ -917,7 +929,8 @@ index 0000000..01365ca
 +    level=Level(h);
 +    if (!level) return false;
 +    const double fps=double(h.fpsrate)/h.fpsscale;
-+    const auto cadence=PlaybackCadence(fps);
++    const auto cadence=PlaybackCadence(fps,StereoSource(h));
++    repeatFilm=cadence.repeatFilm;
 +    doubleRate=cadence.doubled;
 +    interval=DVD_TIME_BASE/cadence.fps;
 +    source=DVD_TIME_BASE/fps;
@@ -1005,10 +1018,11 @@ index 0000000..01365ca
 +    m_processInfo.SetVideoDecoderName(GetName(),vpu!=nullptr);
 +    m_processInfo.SetVideoDimensions((mvc || tab)?2*h.width:h.width,tab?h.height/2:h.height);
 +    m_processInfo.SetVideoInterlaced(false);
++    const int choice=settings->GetInt("videoplayer.am9memccadence");
 +    CLog::Log(LOGINFO,"AM9 MEMC cadence requested={} selected={} source={:.3f} target={:.3f}",
-+              settings->GetInt("videoplayer.am9memccadence")==1?"2x":"60",
-+              doubleRate?"2x":"60",fps,cadence.fps);
-+    if(const int problem=CadenceProblem(Target(fps,true)))
++              choice==2?"auto":choice==1?"2x":"60",
++              doubleRate?"2x":repeatFilm?"2x-repeat":"60",fps,cadence.fps);
++    if(const int problem=repeatFilm?0:CadenceProblem(Target(fps,true)))
 +    {
 +      const auto& strings=CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
 +      const auto text=StringUtils::Format(strings.Get(problem),Target(fps,true));
@@ -1284,7 +1298,8 @@ index 0000000..01365ca
 +      pair.topBottom=topBottom;
 +      pair.swapEyes=swapEyes;
 +      pair.quality=level;
-+      pair.doubleRate=doubleRate;
++      pair.doubleRate=doubleRate || repeatFilm;
++      pair.filmSteps=repeatFilm ? (spans ? 4u : 2u) : 0u;
 +      pending=true;
 +    }
 +
@@ -1364,10 +1379,10 @@ index 0000000..01365ca
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
 new file mode 100644
-index 0000000..d07802a
+index 0000000..14946d1
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,56 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "DVDVideoCodec.h"
@@ -1387,6 +1402,10 @@ index 0000000..d07802a
 +inline bool IsTAB(const CDVDStreamInfo& h)
 +{
 +  return h.stereo_mode=="top_bottom" || h.stereo_mode=="bottom_top";
++}
++inline bool StereoSource(const CDVDStreamInfo& h)
++{
++  return IsMVC(h) || IsTAB(h) || h.stereo_mode=="left_right" || h.stereo_mode=="right_left";
 +}
 +inline bool AnnexMVC(const CDVDStreamInfo& h)
 +{
@@ -1772,10 +1791,10 @@ index 0000000..686d4c5
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..6d4afc3
+index 0000000..ea9a687
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,315 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1835,6 +1854,26 @@ index 0000000..6d4afc3
 +  if(duration<=0.0)return 0.f;
 +  if(sample>=pts+duration-1000.0)return 1.f;
 +  return static_cast<float>(std::clamp((sample-pts)/duration,0.0,1.0));
++}
++
++inline bool WantsDouble(int setting,bool stereo)
++{
++  return setting==1 || (setting==2 && stereo);
++}
++
++inline bool FilmRate(double fps)
++{
++  return std::abs(fps-24000.0/1001)<.01 || std::abs(fps-24.0)<.01;
++}
++
++// Quantize the presentation time, never the audio or HDMI clock.
++// Two intervals at 5:2 produce A, AB, B, B, BC. Both B slots use
++// the same source texture. Keep quarter steps across a skipped unit.
++inline float FilmPhase(float phase,unsigned steps)
++{
++  if(!steps)return phase;
++  const float scale=static_cast<float>(steps);
++  return std::round(phase*scale)/scale;
 +}
 +
 +struct MVCClock
@@ -2263,10 +2302,10 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..d489218 100644
+index 8e15f89..6780b01 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-@@ -42,8 +42,22 @@ struct DoviRpu
+@@ -42,8 +42,23 @@ struct DoviRpu
  };
 
  // should be entirely filled by all codecs
@@ -2275,6 +2314,7 @@ index 8e15f89..d489218 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
++  unsigned filmSteps{};
 +  bool pacedMVC{}, doubleRate{}, duplicateView{}, useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{}, pairDuration{};
@@ -2289,7 +2329,7 @@ index 8e15f89..d489218 100644
  public:
    VideoPicture() = default;
    ~VideoPicture();
-@@ -191,6 +205,8 @@ public:
+@@ -191,6 +206,8 @@ public:
     * should return codecs name
     */
    virtual const char* GetName() = 0;
@@ -2340,7 +2380,7 @@ index 88c5971..3c30a5b 100644
    virtual int GetDataLevel() const override;
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 322c2a5..b5f0cb7 100644
+index 322c2a5..c7e6086 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -9,6 +9,8 @@
@@ -2363,7 +2403,7 @@ index 322c2a5..b5f0cb7 100644
 +      if (am9Level)
 +      {
 +        std::string stereoMode;
-+        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::PlaybackCadence(framerate).fps), 3840,
++        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::PlaybackCadence(framerate, AM9::StereoSource(hint)).fps), 3840,
 +                                                2160, stereoMode);
 +      }
 +      else
@@ -2803,10 +2843,10 @@ index 0000000..e68b298
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..c8b2fc8
+index 0000000..28ca5cd
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,991 @@
+@@ -0,0 +1,996 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -2960,6 +3000,9 @@ index 0000000..c8b2fc8
 +  GLenum prior{};
 +  uint64_t lastId{}, leftOutput{}, eyeReuse{};
 +  GLuint packedIds[3]{};
++  uint64_t filmSource{};
++  unsigned filmRepeats{};
++  GLuint filmIds[3]{};
 +  uint64_t windowId{},streamId{};
 +  int ceiling{4};
 +  static int NextLevel(int quality,double target,double display,double elapsed,
@@ -3017,6 +3060,8 @@ index 0000000..c8b2fc8
 +    nextSlot=0;cachedPhase=-1.0f;
 +    failed=rifeReady=reportedPrior=false;
 +    leftOutput=eyeReuse=0;
++    filmSource=0;
++    filmRepeats=0;
 +    lastId=count=total=late=held=0;
 +    maxGap=0;
 +    start=last=0;
@@ -4281,7 +4326,7 @@ index 2df1152..883e841 100644
    // Feature support
    virtual bool SupportsMultiPassRendering() = 0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..30df1b7 100644
+index 92b060b..35042e3 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -4330,7 +4375,7 @@ index 92b060b..30df1b7 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,260 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,280 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -4349,8 +4394,10 @@ index 92b060b..30df1b7 100644
 +  } restore{slot.fields[FIELD_FULL]};
 +  const auto& meta = slot.am9;
 +  const bool clocked=meta.pacedMVC && m_am9ClockIndex==index && m_am9ClockTick!=0;
-+  const float phase=clocked?m_am9ClockPhase:meta.phase;
-+  const bool endpoint=clocked && phase>=.999f;
++  const float rawPhase=clocked?m_am9ClockPhase:meta.phase;
++  const float phase=meta.cut?rawPhase:AM9::FilmPhase(rawPhase,meta.filmSteps);
++  const bool endpoint=(clocked && rawPhase>=.999f) ||
++                      (meta.filmSteps && !meta.cut && phase>=.999f);
 +  const float synthesis=(endpoint || meta.cut)?0.f:phase;
 +  const uint64_t drawId=clocked?m_am9ClockTick:meta.outputId;
 +  if (meta.future && slot.videoBuffer && m_currentField == FIELD_FULL && m_format == AV_PIX_FMT_YUV420P)
@@ -4429,9 +4476,21 @@ index 92b060b..30df1b7 100644
 +      // At the end of an interval, present B unchanged. Never extrapolate
 +      // an expired field or cross a scene cut while waiting for the next pair.
 +      const auto first=endpoint?frame(meta.future.get(),meta.futureId):frame(slot.videoBuffer,meta.currentId);
-+      const bool ok=m_am9->Render(first,frame(meta.future.get(),meta.futureId),
-+                           slot.image.width,slot.image.height,meta.views,quality,synthesis,
-+                           "/usr/share/kodi/am9/flownet.bin",ids);
++      // Only consecutive native endpoints may bypass Render. No retained
++      // decoder buffers. Clear() invalidates the cache with the textures.
++      const bool nativeFilm=meta.filmSteps && !meta.cut && synthesis==0.f &&
++                            !(clocked && m_am9ClockHeld);
++      const bool repeat=nativeFilm && first.serial && m_am9->filmSource==first.serial &&
++                        m_am9->Resident(first.serial) && m_am9->level==quality;
++      bool ok=true;
++      if(repeat)
++        std::copy_n(m_am9->filmIds,3,ids);
++      else
++        ok=m_am9->Render(first,frame(meta.future.get(),meta.futureId),
++                         slot.image.width,slot.image.height,meta.views,quality,synthesis,
++                         "/usr/share/kodi/am9/flownet.bin",ids);
++      m_am9->filmSource=ok && nativeFilm?first.serial:0;
++      if(m_am9->filmSource)std::copy_n(ids,3,m_am9->filmIds);
 +      m_am9->adlaData=nullptr;
 +      if (ok && view==RenderStereoView::LEFT)
 +      {
@@ -4462,6 +4521,7 @@ index 92b060b..30df1b7 100644
 +        {
 +          g.start=now;
 +          g.windowId=drawId;
++          g.filmRepeats=0;
 +          g.total=g.count=g.late=g.held=0;
 +          g.used=g.missed=0;
 +          g.maxGap=0;
@@ -4477,6 +4537,7 @@ index 92b060b..30df1b7 100644
 +          g.maxGap=std::max(g.maxGap,gap);
 +          if (gap>25.0) ++g.late;
 +          ++g.total;
++          if(repeat)++g.filmRepeats;
 +          if (synthesis>0.025f) ++g.count;
 +          if (clocked && m_am9ClockHeld) ++g.held;
 +          if (now-g.start>=5.0 ||
@@ -4490,6 +4551,10 @@ index 92b060b..30df1b7 100644
 +            CLog::Log(LOGINFO,"AM9 GLES level={} submitted/s={:.2f} interpolated/s={:.2f} gaps>25ms={} maxGap={:.1f}ms generated/s={:.2f} skipped={} display={:.3f}",
 +                      quality,g.total/seconds,g.count/seconds,g.late,g.maxGap,
 +                      double(produced)/seconds,produced>g.total?produced-g.total:0,display);
++            if(meta.filmSteps)
++              CLog::Log(LOGINFO,"AM9 GLES 2x-repeat cached/s={:.2f} display={:.3f}",
++                        g.filmRepeats/seconds,display);
++            g.filmRepeats=0;
 +            if(clocked)
 +              CLog::Log(LOGINFO,"AM9 GLES MVC display-clock held={} raster={}x{} pair={}",
 +                        g.held,g.WarpExtent(g.width,2*g.views),g.WarpExtent(g.height,2),meta.outputId);
@@ -4592,7 +4657,7 @@ index 92b060b..30df1b7 100644
    {
      return false;
    }
-@@ -1201,7 +1465,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1485,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -4602,7 +4667,7 @@ index 92b060b..30df1b7 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1590,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1610,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 
