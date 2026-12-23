@@ -124,7 +124,7 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..fe050b3
+index 0000000..5c02d5a
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 @@ -0,0 +1,264 @@
@@ -287,7 +287,7 @@ index 0000000..fe050b3
 +  }
 +  std::vector<std::shared_ptr<AdlaFlow>> Submit(const Image& a,const Image& b,int width,int h,
 +      int eyes,double next,double interval,double start,double end,uint64_t idA,uint64_t idB,
-+      bool duplicate=false)
++      bool duplicate=false,bool clockedMVC=false)
 +  {
 +    if(!healthy)return {};
 +    Job job;
@@ -384,7 +384,7 @@ index 0000000..fe050b3
 +    {
 +      std::lock_guard lock(mutex);
 +      // Absorb short decoder bursts. Bound latency on seeks and overload.
-+      if(pending.size()==2)pending.pop_front();
++      while(pending.size()>=(clockedMVC?6u:2u))pending.pop_front();
 +      pending.push_back(std::move(job));
 +    }
 +    cv.notify_one();
@@ -487,10 +487,10 @@ index 0000000..cf8d2ee
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..d221df5
+index 0000000..ec15b6e
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,727 @@
+@@ -0,0 +1,735 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -732,7 +732,7 @@ index 0000000..d221df5
 +        std::chrono::steady_clock::now()-start).count();
 +    ++frames;
 +    ++measured;
-+    if (frames==1 || frames%240==0)
++    if (captureWindow==std::chrono::steady_clock::time_point{} || measured>=240)
 +    {
 +      CLog::Log(LOGINFO,"AM9 VPU GE2D active {}x{} views={} frames={} capture avg {:.2f} ms",
 +                w,h,mvc ? 2 : 1,frames,double(captureUs)/1000.0/measured);
@@ -787,9 +787,9 @@ index 0000000..d221df5
 +  }
 +  bool IsAM9Memc() const override { return true; }
 +  double GetAM9TargetFps() const override { return double(DVD_TIME_BASE)/interval; }
-+  // Four source pairs provide ~167 ms at film rates, without exhausting
++  // Six source pairs provide ~250 ms at film rates, without exhausting
 +  // the decoder's ten DMA destinations (including ADLA and GLES leases).
-+  unsigned GetAllowedReferences() override {return vpu && mvc?4:6;}
++  unsigned GetAllowedReferences() override {return 6;}
 +  bool ClockedMVC() const {return vpu && mvc;}
 +  void MarkClocked(VideoPicture& p)
 +  {
@@ -907,6 +907,9 @@ index 0000000..d221df5
 +    cutSampleId=0;
 +    if(ClockedMVC()){streamId=serial.fetch_add(1);outputId=0;}
 +    captureWindow={};
++    measured=0;
++    captureUs=prepUs=syncUs=0;
++    prepCount=captureMisses=0;
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -997,20 +1000,25 @@ index 0000000..d221df5
 +
 +  VCReturn GetPicture(VideoPicture* out) override
 +  {
-+    if (!ClockedMVC() || !adla) return Produce(out);
-+    const auto ready=[](const VideoPicture& p) {
-+      return !p.am9.adla || p.am9.adla->ready.load(std::memory_order_acquire);
-+    };
-+    if (lead.ReleaseReady(*out,ready,0)) return VC_PICTURE;
++    if (!ClockedMVC()) return Produce(out);
++    if (lead.Started() && lead.Pop(*out)) return VC_PICTURE;
++    if (lead.Started()) return Produce(out);
++
 +    VideoPicture nextPicture;
 +    const auto ret=Produce(&nextPicture);
 +    if (ret==VC_EOF && lead.Pop(*out)) return VC_PICTURE;
-+    if (ret==VC_BUFFER && lead.ReleaseReady(*out,ready,0)) return VC_PICTURE;
 +    if (ret==VC_REOPEN || ret==VC_FLUSHED || ret==VC_ERROR) lead.Clear();
 +    if (ret!=VC_PICTURE) return ret;
-+    if (nextPicture.am9.outputId==1)
-+      CLog::Log(LOGINFO,"AM9 MEMC MVC ADLA pair queue=3, display-clock synthesis");
-+    return lead.Push(nextPicture,*out,3) ? VC_PICTURE : VC_NONE;
++    // Do not fill the startup reservoir with decoder preroll before a seek.
++    if (!lead.Size() && (!nextPicture.am9.future || (nextPicture.iFlags&DVP_FLAG_DROPPED)))
++    {
++      out->CopyRef(nextPicture);
++      return VC_PICTURE;
++    }
++    if (!lead.Prime(nextPicture,*out)) return VC_NONE;
++    CLog::Log(LOGINFO,"AM9 MEMC MVC primed pairs={} spanMs={:.1f} asyncADLA={}",
++              lead.Size()+1,(nextPicture.pts-out->pts)/1000.0,bool(adla));
++    return VC_PICTURE;
 +  }
 +
 +  VCReturn Produce(VideoPicture* out)
@@ -1124,7 +1132,7 @@ index 0000000..d221df5
 +      if(ClockedMVC())next=a.pts;
 +      if(adla && !cut)
 +        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts,currentId,pair.futureId,
-+                            duplicate);
++                            duplicate,ClockedMVC());
 +      const auto done=std::chrono::steady_clock::now();
 +      b.videoBuffer->SyncEnd();
 +      if(readA) a.videoBuffer->SyncEnd();
@@ -1544,10 +1552,10 @@ index 0000000..8e308ce
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..2075517
+index 0000000..f272510
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,186 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1564,14 +1572,18 @@ index 0000000..2075517
 +template<class Picture>
 +class StereoLead
 +{
-+  std::array<Picture,5> slots{};
++  std::array<Picture,6> slots{};
 +  unsigned head{}, count{};
++  bool primed{};
 +public:
 +  void Clear()
 +  {
 +    for(auto& slot:slots) slot.Reset();
 +    head=count=0;
++    primed=false;
 +  }
++  bool Started() const { return primed; }
++  unsigned Size() const { return count; }
 +  bool Pop(Picture& out)
 +  {
 +    if(!count) return false;
@@ -1581,20 +1593,14 @@ index 0000000..2075517
 +    --count;
 +    return true;
 +  }
-+  // Return completed work to Kodi before the next blocking GE2D dequeue.
-+  // Never overtake an unfinished field. Clocked MVC queues one pair
-+  // per source interval, so no additional output-slot lookahead is needed.
-+  template<class Ready>
-+  bool ReleaseReady(Picture& out,Ready ready,unsigned keep=2)
++  // Prime once before Kodi starts the media clock. After the initial
++  // burst, publish each pair immediately, even while ADLA is working.
++  bool Prime(const Picture& in,Picture& out)
 +  {
-+    return count>keep && ready(slots[head]) && Pop(out);
-+  }
-+  bool Push(const Picture& in,Picture& out,unsigned capacity=5)
-+  {
-+    const bool ready=count>=std::clamp(capacity,1u,5u) && Pop(out);
 +    slots[(head+count)%slots.size()].CopyRef(in);
 +    ++count;
-+    return ready;
++    primed=count==slots.size();
++    return primed && Pop(out);
 +  }
 +};
 +
@@ -1737,7 +1743,7 @@ index 0000000..2075517
 +}
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index dabe064..6357e6b 100644
+index dabe064..b0d3c79 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -2561,6 +2561,13 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
@@ -1833,6 +1839,15 @@ index dabe064..6357e6b 100644
      m_amlVideoFile = amlVideoFile;
    }
 
+@@ -3026,7 +3084,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+     Reset();
+     return false;
+   }
+-  if (iSize > 50000)
++  if (iSize > 50000 && !(m_am9Capture && am_private->video_format==VFORMAT_H264MVC))
+     usleep(2000); // wait 2ms to process larger packets
+
+   if (iSize > 0)
 @@ -3392,7 +3450,11 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
    if (m_drain)
      queued_frames = m_amlVideoFile->IOControl(AMLVIDEO_IOC_GET_VFQ, &queued_frames) == 0 ? queued_frames : 0;
@@ -4346,7 +4361,7 @@ index f719b5a..90d390d 100644
 
      AVColorPrimaries m_srcPrimaries;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index fc0b886..cf7ca61 100644
+index fc0b886..371dfbd 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -7,6 +7,8 @@
@@ -4441,7 +4456,7 @@ index fc0b886..cf7ca61 100644
      m_free.clear();
 +    m_mvcClock.Reset();
 +    m_mvcPresents=m_mvcDrops=m_mvcSolo=0;
-+    m_mvcAge=m_mvcMaxAge=0;
++    m_mvcAge=m_mvcMaxAge=m_mvcAhead=0;
      m_startSource = -1;
      m_startShowsAlone = false;
      m_presentsource = -1;
@@ -4492,7 +4507,7 @@ index fc0b886..cf7ca61 100644
          m_free.clear();
 +        m_mvcClock.Reset();
 +        m_mvcPresents=m_mvcDrops=m_mvcSolo=0;
-+        m_mvcAge=m_mvcMaxAge=0;
++        m_mvcAge=m_mvcMaxAge=m_mvcAhead=0;
          m_startSource = -1;
          m_startShowsAlone = false;
          m_presentsource = -1;
@@ -4555,7 +4570,7 @@ index fc0b886..cf7ca61 100644
    m_queued.push_back(m_free.front());
    m_free.pop_front();
    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
-@@ -1361,6 +1425,116 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
+@@ -1361,6 +1425,118 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
    return level;
  }
 
@@ -4655,14 +4670,16 @@ index fc0b886..cf7ca61 100644
 +
 +  if(m_mvcClock.tick!=previousTick && !paused)
 +  {
++    const auto& newest=m_queued.empty()?pair:m_Queue[m_queued.back()];
++    m_mvcAhead+=(newest.pts+newest.mvcDuration-sample)/1000.0;
 +    m_mvcAge+=lag/1000.0;
 +    m_mvcMaxAge=std::max(m_mvcMaxAge,lag/1000.0);
 +    if(held)++m_mvcSolo;
 +    if(++m_mvcPresents==300)
 +    {
-+      CLog::Log(LOGINFO,"AM9 MEMC MVC clock lagMs={:.1f} maxMs={:.1f} held={} pairDrops={} queued={}",
-+                m_mvcAge/300.0,m_mvcMaxAge,m_mvcSolo,m_mvcDrops,m_queued.size());
-+      m_mvcAge=m_mvcMaxAge=0;
++      CLog::Log(LOGINFO,"AM9 MEMC MVC clock lagMs={:.1f} maxMs={:.1f} held={} pairDrops={} queued={} aheadMs={:.1f}",
++                m_mvcAge/300.0,m_mvcMaxAge,m_mvcSolo,m_mvcDrops,m_queued.size(),m_mvcAhead/300.0);
++      m_mvcAge=m_mvcMaxAge=m_mvcAhead=0;
 +      m_mvcPresents=m_mvcDrops=m_mvcSolo=0;
 +    }
 +  }
@@ -4672,7 +4689,7 @@ index fc0b886..cf7ca61 100644
  void CRenderManager::PrepareNextRender()
  {
    if (m_queued.empty())
-@@ -1409,8 +1583,9 @@ void CRenderManager::PrepareNextRender()
+@@ -1409,8 +1585,9 @@ void CRenderManager::PrepareNextRender()
    if (!isPaused)
      renderPts += m_displayLatency;
 
@@ -4683,7 +4700,7 @@ index fc0b886..cf7ca61 100644
 
    if (m_clockSync.m_enabled && !m_presenting)
    {
-@@ -1564,7 +1739,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
+@@ -1564,7 +1741,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
  {
    std::unique_lock lock(m_statelock);
 
@@ -4706,17 +4723,17 @@ index fc0b886..cf7ca61 100644
      return UNKNOWN_RELEASE_LEAD_MS;
 
    // no lead until the display mode of a pending refresh switch is applied. A start picture the
-@@ -1586,6 +1775,9 @@ void CRenderManager::DiscardBuffer()
+@@ -1586,6 +1777,9 @@ void CRenderManager::DiscardBuffer()
 
    m_startSource = -1;
    m_startShowsAlone = false;
 +  m_mvcClock.Reset();
 +  m_mvcPresents=m_mvcDrops=m_mvcSolo=0;
-+  m_mvcAge=m_mvcMaxAge=0;
++  m_mvcAge=m_mvcMaxAge=m_mvcAhead=0;
    while(!m_queued.empty())
    {
      m_discard.push_back(m_queued.front());
-@@ -1617,6 +1809,17 @@ void CRenderManager::CheckEnableClockSync()
+@@ -1617,6 +1811,17 @@ void CRenderManager::CheckEnableClockSync()
    int framesPerVsync = 1;
    const double displayFps = m_displayFps;
 
@@ -4735,7 +4752,7 @@ index fc0b886..cf7ca61 100644
    {
      double fps = static_cast<double>(m_fps);
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
-index 1fbe01c..ff697e8 100644
+index 1fbe01c..96bb9c8 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 @@ -8,9 +8,11 @@
@@ -4776,7 +4793,7 @@ index 1fbe01c..ff697e8 100644
    int m_QueueSkip = 0;
 +  AM9::MVCClock m_mvcClock;
 +  unsigned m_mvcPresents{}, m_mvcDrops{}, m_mvcSolo{};
-+  double m_mvcAge{}, m_mvcMaxAge{};
++  double m_mvcAge{}, m_mvcMaxAge{}, m_mvcAhead{};
 
    struct SPresent
    {

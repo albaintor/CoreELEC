@@ -69,39 +69,29 @@ int main(int argc,char** argv)
     Frame out;
     for(int n:{1,5,6,3000})
     {
+      q.Clear();
       int expected=1;
       for(int i=1;i<=n;++i)
       {
-        bool ready=q.Push(Frame{i},out);
-        assert(ready==(i>5));
-        if(ready) assert(out.id==expected++);
+        if(!q.Started())
+        {
+          if(q.Prime(Frame{i},out))
+          {
+            assert(i==6 && out.id==expected++ && q.Size()==5);
+            while(q.Pop(out))assert(out.id==expected++);
+          }
+        }
+        else assert(i==expected++);
       }
-      while(q.Pop(out)) assert(out.id==expected++);
+      while(q.Pop(out))assert(out.id==expected++);
       assert(expected==n+1);
     }
-    for(int i=1;i<=5;++i) assert(!q.Push(Frame{i},out));
     q.Clear();
-    assert(!q.Pop(out));
-    for(int i=1;i<=5;++i) assert(!q.Push(Frame{i},out));
-    assert(!q.ReleaseReady(out,[](const Frame& f){return f.id>1;}));
-    for(int i=1;i<=3;++i)
-    {
-      assert(q.ReleaseReady(out,[](const Frame&){return true;}));
-      assert(out.id==i);
-    }
-    assert(!q.ReleaseReady(out,[](const Frame&){return true;}));
-    assert(q.Pop(out) && out.id==4);
-    assert(q.Pop(out) && out.id==5);
+    assert(!q.Prime(Frame{42},out));
+    q.Clear();
+    assert(!q.Pop(out) && !q.Started());
     const double period=1001000.0/60;
     const double fps=60000.0/1001;
-    // Clocked mode releases the oldest ready source pair without
-    // withholding two additional intervals for the old output-slot policy.
-    assert(!q.Push(Frame{1},out,3));
-    assert(q.ReleaseReady(out,[](const Frame&){return true;},0) && out.id==1);
-    for(int i=1;i<=3;++i)assert(!q.Push(Frame{i},out,3));
-    assert(!q.ReleaseReady(out,[](const Frame&){return false;},0));
-    assert(q.Push(Frame{4},out,3) && out.id==1);
-    for(int i=2;i<=4;++i) assert(q.Pop(out) && out.id==i);
     // 24 -> 60 clock lattice, including rounded PTS and repeated eye draws.
     AM9::MVCClock clock;
     const double origin=2539303683.0;
@@ -131,6 +121,32 @@ int main(int argc,char** argv)
     assert(clock.tick==before);
     const double after=clock.Sample(previous+period*6,origin,fps,1,false,false);
     assert(std::abs(after-previous-period*6)<.01 && clock.tick==before+6);
+    // Replay a decoder with the measured deficit (116 pairs in 5 s).
+    // Compare the old per-pair inference gate to a real six-pair preroll.
+    for(const double rate:{23.976,23.2})
+    {
+      for(bool prime:{false,true})
+      {
+        AM9::MVCClock replay;
+        unsigned expired=0,intermediate=0;
+        for(int n=0;n<300;++n)
+        {
+          const double t=n*period;
+          const double sample=replay.Sample(t,0,fps,1,false,false);
+          const double elapsed=t+(prime?5.0e6/rate:0.0);
+          const int available=static_cast<int>(std::floor((elapsed-(prime?0.:36000.))*rate/1.e6));
+          const int desired=static_cast<int>(std::floor((sample+1000.)/source));
+          const int index=std::min(desired,available);
+          const double pts=index*source;
+          if(index<0 || sample>pts+source+1000.)++expired;
+          else if(AM9::MVCPhase(sample,pts,source)>.025f)++intermediate;
+        }
+        if(prime)assert(expired==0 && intermediate==240);
+        else assert(expired>100);
+        std::cout<<"MVC 5s rate="<<rate<<" primed="<<prime
+                 <<" expired="<<expired<<" intermediate="<<intermediate<<std::endl;
+      }
+    }
     // Seek resets the origin and pauses freeze the chosen source time.
     assert(clock.Sample(origin-5000000,origin-5000000,fps,2,false,true)==origin-5000000);
     assert(AM9::MVCPhase(origin-1000,origin,source)==0.f);
