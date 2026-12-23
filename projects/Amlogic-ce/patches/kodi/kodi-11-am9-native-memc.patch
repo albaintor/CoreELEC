@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..ce144c8 100644
+index a3b7215..09b220d 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,31 @@ msgstr ""
+@@ -26264,3 +26264,47 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -34,11 +34,27 @@ index a3b7215..ce144c8 100644
 +msgctxt "#39857"
 +msgid "Ultimate (RIFE)"
 +msgstr ""
++
++msgctxt "#39858"
++msgid "MEMC output frame rate"
++msgstr ""
++
++msgctxt "#39859"
++msgid "60 fps (59.94 for fractional sources)"
++msgstr ""
++
++msgctxt "#39860"
++msgid "Double source frame rate (2x)"
++msgstr ""
++
++msgctxt "#39861"
++msgid "Choose one interpolated frame per source interval (47.952/48/50/59.94/60 fps) when the HDMI display supports the matching refresh rate. Otherwise use the standard 60 fps mode. Applies to MEMC 2D and 3D on the next playback."
++msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..86887d6 100755
+index 62710ba..5cfd789 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,34 @@
+@@ -47,6 +47,45 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -66,6 +82,17 @@ index 62710ba..86887d6 100755
 +              <option label="39854">2</option>
 +              <option label="39855">3</option>
 +              <option label="39857">4</option>
++            </options>
++          </constraints>
++          <control type="list" format="string" />
++        </setting>
++        <setting id="videoplayer.am9memccadence" type="integer" label="39858" help="39861">
++          <level>1</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="39859">0</option>
++              <option label="39860">1</option>
 +            </options>
 +          </constraints>
 +          <control type="list" format="string" />
@@ -365,14 +392,108 @@ index 0000000..fe050b3
 +  }
 +};
 +}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
+new file mode 100644
+index 0000000..cf8d2ee
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "AM9Motion.h"
++#include "ServiceBroker.h"
++#include "settings/DisplaySettings.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/Variant.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <limits>
++
++namespace AM9
++{
++// MEMC outputs packed SBS/TAB over ordinary progressive HDMI timings.
++// Prefer a full UHD canvas; use a 1080p mode if it is the only allowed
++// matching timing. Never invent timings or choose a frame-packed mode.
++inline RESOLUTION FindCadenceResolution(double target)
++{
++  auto& gfx=CServiceBroker::GetWinSystem()->GetGfxContext();
++  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++  const auto whitelist=settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST);
++  auto& display=CDisplaySettings::GetInstance();
++  std::vector<RESOLUTION> candidates;
++  gfx.GetAllowedResolutions(candidates);
++  RESOLUTION best=RES_INVALID;
++  int penalty=std::numeric_limits<int>::max();
++  for(const auto candidate:candidates)
++  {
++    if(candidate<RES_DESKTOP)continue;
++    const auto& mode=display.GetResolutionInfo(candidate);
++    if(!(mode.dwFlags&D3DPRESENTFLAG_PROGRESSIVE) ||
++       (mode.dwFlags&D3DPRESENTFLAG_MODEMASK) ||
++       mode.iScreenWidth<1920 || mode.iScreenHeight<1080 ||
++       !CadenceMatch(mode.fRefreshRate,target))
++      continue;
++    if(!whitelist.empty())
++    {
++      const auto name=display.GetStringFromRes(candidate);
++      if(std::none_of(whitelist.begin(),whitelist.end(),
++                     [&](const CVariant& entry){return entry.asString()==name;}))
++        continue;
++    }
++    const int score=std::abs(mode.iScreenWidth-3840)+std::abs(mode.iScreenHeight-2160);
++    if(score<penalty)
++    {
++      best=candidate;
++      penalty=score;
++    }
++  }
++  return best;
++}
++
++struct CadenceChoice
++{
++  double fps;
++  bool doubled;
++};
++
++inline CadenceChoice PlaybackCadence(double source)
++{
++  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++  const bool requested=settings->GetInt("videoplayer.am9memccadence")==1;
++  if(requested)
++  {
++    const double target=Target(source,true);
++    const auto& gfx=CServiceBroker::GetWinSystem()->GetGfxContext();
++    const bool adjust=settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE)
++                         !=ADJUST_REFRESHRATE_OFF;
++    if(adjust?FindCadenceResolution(target)!=RES_INVALID:CadenceMatch(gfx.GetFPS(),target))
++      return {target,true};
++  }
++  return {Target(source),false};
++}
++
++inline RESOLUTION SelectCadenceResolution(float target,int width,int height,bool stereo,bool doubled)
++{
++  if(doubled)
++  {
++    const auto res=FindCadenceResolution(target);
++    if(res!=RES_INVALID)return res;
++  }
++  return CResolutionUtils::ChooseBestResolution(target,width,height,stereo);
++}
++} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..9aa9ee3
+index 0000000..d221df5
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,727 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
++#include "AM9Cadence.h"
 +#include "AM9MVC.h"
 +#include "AM9Motion.h"
 +#include "AM9Adla.h"
@@ -401,7 +522,7 @@ index 0000000..9aa9ee3
 +  CDVDStreamInfo original;
 +  CDVDCodecOptions originalOptions;
 +  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, hdmi3D{};
-+  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
++  bool mvc{}, doubleRate{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{}, prepUs{}, syncUs{};
 +  unsigned prepCount{}, captureMisses{};
@@ -665,6 +786,7 @@ index 0000000..9aa9ee3
 +    if (software) software->SetSpeed(value);
 +  }
 +  bool IsAM9Memc() const override { return true; }
++  double GetAM9TargetFps() const override { return double(DVD_TIME_BASE)/interval; }
 +  // Four source pairs provide ~167 ms at film rates, without exhausting
 +  // the decoder's ten DMA destinations (including ADLA and GLES leases).
 +  unsigned GetAllowedReferences() override {return vpu && mvc?4:6;}
@@ -673,6 +795,7 @@ index 0000000..9aa9ee3
 +  {
 +    if(!ClockedMVC())return;
 +    p.am9.pacedMVC=true;
++    p.am9.doubleRate=doubleRate;
 +    p.am9.targetFps=double(DVD_TIME_BASE)/interval;
 +    p.am9.streamId=streamId;
 +    p.am9.outputId=++outputId;
@@ -685,7 +808,9 @@ index 0000000..9aa9ee3
 +    level=Level(h);
 +    if (!level) return false;
 +    const double fps=double(h.fpsrate)/h.fpsscale;
-+    interval=DVD_TIME_BASE/Target(fps);
++    const auto cadence=PlaybackCadence(fps);
++    doubleRate=cadence.doubled;
++    interval=DVD_TIME_BASE/cadence.fps;
 +    source=DVD_TIME_BASE/fps;
 +    mvc=IsMVC(h);
 +    tab=IsTAB(h);
@@ -770,7 +895,10 @@ index 0000000..9aa9ee3
 +    m_processInfo.SetVideoDecoderName(GetName(),vpu!=nullptr);
 +    m_processInfo.SetVideoDimensions((mvc || tab)?2*h.width:h.width,tab?h.height/2:h.height);
 +    m_processInfo.SetVideoInterlaced(false);
-+    CLog::Log(LOGINFO,"AM9 MEMC GLES {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,Target(fps));
++    CLog::Log(LOGINFO,"AM9 MEMC cadence requested={} selected={} source={:.3f} target={:.3f}",
++              settings->GetInt("videoplayer.am9memccadence")==1?"2x":"60",
++              doubleRate?"2x":"60",fps,cadence.fps);
++    CLog::Log(LOGINFO,"AM9 MEMC GLES {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,cadence.fps);
 +    return true;
 +  }
 +  void Reset() override
@@ -1012,6 +1140,7 @@ index 0000000..9aa9ee3
 +      pair.topBottom=topBottom;
 +      pair.swapEyes=swapEyes;
 +      pair.quality=level;
++      pair.doubleRate=doubleRate;
 +      pending=true;
 +    }
 +
@@ -1415,10 +1544,10 @@ index 0000000..8e308ce
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..ce6cabd
+index 0000000..2075517
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,188 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1534,9 +1663,15 @@ index 0000000..ce6cabd
 +  return eyes==2 && ratio>=1.6f ? ratio*0.5f : ratio;
 +}
 +
-+inline double Target(double fps)
++inline double Target(double fps,bool doubled=false)
 +{
++  if(doubled)return fps*2.0;
 +  return std::abs(fps-23.976)<0.012 || std::abs(fps-29.97)<0.012 ? 60000.0/1001 : 60.0;
++}
++
++inline bool CadenceMatch(double mode,double target)
++{
++  return std::abs(mode-target)<0.01;
 +}
 +
 +// Allow millisecond timecode rounding in Matroska without accumulating drift.
@@ -1751,7 +1886,7 @@ index 0bc9a7f..def61db 100644
    std::mutex       m_amlVideoFileMutex;
    std::deque<DequeuedFrame> m_dequeuedFrames;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
-index 6e8283c..7563a84 100644
+index 6e8283c..28ee578 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 @@ -1,8 +1,14 @@
@@ -1766,7 +1901,7 @@ index 6e8283c..7563a84 100644
 +set_source_files_properties(edge264/src/edge264mvc.c PROPERTIES
 +  COMPILE_OPTIONS "-std=gnu11;-fwrapv;-flax-vector-conversions;-Wno-override-init;-Wno-error=sign-compare"
 +  SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
-+set(HEADERS AM9Codec.h AM9MVC.h AM9Motion.h
++set(HEADERS AM9Codec.h AM9Cadence.h AM9MVC.h AM9Motion.h
 +            AddonVideoCodec.h
              DVDVideoCodec.h
              DVDVideoCodecFFmpeg.h
@@ -1784,7 +1919,7 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..a6acbad 100644
+index 8e15f89..d489218 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -42,8 +42,22 @@ struct DoviRpu
@@ -1796,7 +1931,7 @@ index 8e15f89..a6acbad 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
-+  bool pacedMVC{}, duplicateView{}, useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
++  bool pacedMVC{}, doubleRate{}, duplicateView{}, useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{}, pairDuration{};
 +  bool cut{};
@@ -1810,11 +1945,12 @@ index 8e15f89..a6acbad 100644
  public:
    VideoPicture() = default;
    ~VideoPicture();
-@@ -191,6 +205,7 @@ public:
+@@ -191,6 +205,8 @@ public:
     * should return codecs name
     */
    virtual const char* GetName() = 0;
 +  virtual bool IsAM9Memc() const { return false; }
++  virtual double GetAM9TargetFps() const { return 0.0; }
 
    /**
     * How many packets should player remember, so codec can recover should
@@ -1860,18 +1996,19 @@ index 88c5971..3c30a5b 100644
    virtual int GetDataLevel() const override;
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 322c2a5..fb307e9 100644
+index 322c2a5..b5f0cb7 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
  #include "VideoPlayer.h"
 
  #include "DVDCodecs/DVDCodecUtils.h"
 +#include "DVDCodecs/Video/AM9Codec.h"
++#include "DVDCodecs/Video/AM9Cadence.h"
  #include "DVDDemuxers/DVDDemux.h"
  #include "DVDDemuxers/DVDDemuxCC.h"
  #include "DVDDemuxers/DVDDemuxFFmpeg.h"
-@@ -4992,7 +4993,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4992,7 +4994,17 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                     (double)DVD_TIME_BASE * hint.fpsscale /
                                                     (hint.fpsrate * (hint.interlaced ? 2 : 1)));
 
@@ -1882,7 +2019,7 @@ index 322c2a5..fb307e9 100644
 +      if (am9Level)
 +      {
 +        std::string stereoMode;
-+        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::Target(framerate)), 3840,
++        m_renderManager.TriggerUpdateResolution(static_cast<float>(AM9::PlaybackCadence(framerate).fps), 3840,
 +                                                2160, stereoMode);
 +      }
 +      else
@@ -1891,7 +2028,7 @@ index 322c2a5..fb307e9 100644
    }
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
-index 1d4f89f..f975b72 100644
+index 1d4f89f..75afab6 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 @@ -9,6 +9,7 @@
@@ -1908,7 +2045,7 @@ index 1d4f89f..f975b72 100644
    m_hints = hint;
 +  if (m_pVideoCodec && m_pVideoCodec->IsAM9Memc())
 +  {
-+    m_fFrameRate = AM9::Target(m_fFrameRate);
++    m_fFrameRate = m_pVideoCodec->GetAM9TargetFps();
 +    m_processInfo.SetVideoFps(static_cast<float>(m_fFrameRate));
 +    m_hints.stereo_mode.clear();
 +    m_fForcedAspectRatio = 0.0f;
@@ -1999,7 +2136,7 @@ index 1d4f89f..f975b72 100644
 -  double config_framerate = m_bFpsInvalid ?
 -    static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()) :
 -    m_fFrameRate;
-+  double config_framerate = pPicture->am9.pacedMVC ? pPicture->am9.targetFps :
++  double config_framerate = (pPicture->am9.pacedMVC || pPicture->am9.doubleRate) ? pPicture->am9.targetFps :
 +    (m_bFpsInvalid ? static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()) :
 +                    m_fFrameRate);
    if (m_processInfo.GetVideoInterlaced())
@@ -2012,7 +2149,7 @@ index 1d4f89f..f975b72 100644
 -  m_ptsTracker.Add(pPicture->pts);
 -  if (!m_stalled)
 -    CalcFrameRate();
-+  // Clocked MVC timestamps describe source pairs, not the 60 Hz
++  // Clocked MVC timestamps describe source pairs, not the requested
 +  // output. Do not let the source rate replace the requested HDMI rate.
 +  if (!pPicture->am9.pacedMVC)
 +  {
@@ -4209,18 +4346,19 @@ index f719b5a..90d390d 100644
 
      AVColorPrimaries m_srcPrimaries;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index fc0b886..cdb0903 100644
+index fc0b886..cf7ca61 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
   */
 
  #include "RenderManager.h"
 +#include "cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h"
 
  /* to use the same as player */
  #include "../VideoPlayer/DVDClock.h"
-@@ -35,6 +36,7 @@
+@@ -35,6 +37,7 @@
  #include "windowing/WinSystem.h"
 
  #include <cmath>
@@ -4228,7 +4366,7 @@ index fc0b886..cdb0903 100644
  #include <memory>
  #include <mutex>
 
-@@ -44,6 +46,18 @@ namespace
+@@ -44,6 +47,18 @@ namespace
  {
  // the video start delay the player assumes for a renderer that cannot report its release lead
  constexpr double UNKNOWN_RELEASE_LEAD_MS = 100.0;
@@ -4247,7 +4385,7 @@ index fc0b886..cdb0903 100644
  } // namespace
 
  class CRenderManager::CPresentThread : public CThread
-@@ -90,6 +104,7 @@ CRenderManager::~CRenderManager()
+@@ -90,6 +105,7 @@ CRenderManager::~CRenderManager()
  {
    std::unique_lock threadLock(m_presentThreadLock);
    StopPresentThread();
@@ -4255,7 +4393,7 @@ index fc0b886..cdb0903 100644
    delete m_pRenderer;
  }
 
-@@ -130,6 +145,13 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
+@@ -130,6 +146,13 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
  bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
  {
 
@@ -4269,7 +4407,7 @@ index fc0b886..cdb0903 100644
    if (m_amdv_wait_delay == -1)
      m_amdv_wait_delay = aml_amdv_wait(picture.hdrType);
 
-@@ -140,6 +162,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+@@ -140,14 +163,18 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
      if (!m_bRenderGUI)
        return true;
 
@@ -4279,7 +4417,17 @@ index fc0b886..cdb0903 100644
      if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
          m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
      {
-@@ -188,6 +213,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+-      if (m_fps != fps)
++      if (m_fps != fps || m_picture.am9.doubleRate!=picture.am9.doubleRate)
+       {
+         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
+                   m_fps, fps);
+         m_fps = fps;
++        m_picture.am9.doubleRate=picture.am9.doubleRate;
+         m_pRenderer->SetFps(fps);
+         m_bTriggerUpdateResolution = true;
+         // Clear stale vsync/late-frame state from the old framerate; CheckEnableClockSync() will recalibrate on the next FrameMove on the main thread.
+@@ -188,6 +215,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
    {
      std::unique_lock lock(m_statelock);
      m_picture.SetParams(picture);
@@ -4287,7 +4435,7 @@ index fc0b886..cdb0903 100644
      m_fps = fps;
      m_orientation = orientation;
      m_NumberBuffers  = buffers;
-@@ -268,6 +294,9 @@ bool CRenderManager::Configure()
+@@ -268,6 +296,9 @@ bool CRenderManager::Configure()
      m_queued.clear();
      m_discard.clear();
      m_free.clear();
@@ -4297,7 +4445,7 @@ index fc0b886..cdb0903 100644
      m_startSource = -1;
      m_startShowsAlone = false;
      m_presentsource = -1;
-@@ -379,6 +408,18 @@ void CRenderManager::FrameMove()
+@@ -379,6 +410,18 @@ void CRenderManager::FrameMove()
        FrameWait(50ms);
      }
 
@@ -4316,7 +4464,7 @@ index fc0b886..cdb0903 100644
      if (!m_presenting)
        CheckEnableClockSync();
    }
-@@ -391,7 +432,8 @@ void CRenderManager::FrameMove()
+@@ -391,7 +434,8 @@ void CRenderManager::FrameMove()
      }
      else
      {
@@ -4326,7 +4474,7 @@ index fc0b886..cdb0903 100644
 
        // release all previous
        for (std::deque<int>::iterator it = m_discard.begin(); it != m_discard.end(); )
-@@ -644,6 +686,11 @@ void CRenderManager::UnInit()
+@@ -644,6 +688,11 @@ void CRenderManager::UnInit()
    m_clockSync.Reset();
    m_dvdClock.GetVsyncPhase().SetPhasePeriod(0);
    m_picture.Reset();
@@ -4338,7 +4486,7 @@ index fc0b886..cdb0903 100644
    m_bRenderGUI = false;
    CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
 
-@@ -678,6 +725,9 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
+@@ -678,6 +727,9 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
          m_queued.clear();
          m_discard.clear();
          m_free.clear();
@@ -4348,7 +4496,18 @@ index fc0b886..cdb0903 100644
          m_startSource = -1;
          m_startShowsAlone = false;
          m_presentsource = -1;
-@@ -1061,6 +1111,7 @@ void CRenderManager::UpdateDisplayFps()
+@@ -842,8 +894,8 @@ RESOLUTION CRenderManager::GetResolution()
+     return res;
+
+   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
+-    res = CResolutionUtils::ChooseBestResolution(m_fps, m_picture.iWidth, m_picture.iHeight,
+-                                                 !m_picture.stereoMode.empty());
++    res = AM9::SelectCadenceResolution(m_fps, m_picture.iWidth, m_picture.iHeight,
++                                       !m_picture.stereoMode.empty(), m_am9Gles && m_picture.am9.doubleRate);
+
+   return res;
+ }
+@@ -1061,6 +1113,7 @@ void CRenderManager::UpdateDisplayFps()
    if (res == m_displayFpsResolution && !m_displayFpsStale)
      return;
 
@@ -4356,7 +4515,28 @@ index fc0b886..cdb0903 100644
    m_displayFpsResolution = res;
    m_displayFps = static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
    m_displayFpsStale = false;
-@@ -1130,7 +1181,7 @@ void CRenderManager::UpdateResolution()
+@@ -1109,10 +1162,18 @@ void CRenderManager::UpdateResolution()
+             m_switching = true;
+           }
+           CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
+-          RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+-              m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty());
++          RESOLUTION res = AM9::SelectCadenceResolution(
++              m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty(),
++              m_am9Gles && m_picture.am9.doubleRate);
+           CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+           UpdateDisplayFps();
++          if(m_am9Gles && m_picture.am9.doubleRate)
++          {
++            const double actual=m_displayFps;
++            CLog::Log(AM9::CadenceMatch(actual,m_fps)?LOGINFO:LOGWARNING,
++                      "AM9 MEMC cadence HDMI target={:.3f} actual={:.3f} mode={}",
++                      m_fps,actual,CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(res).strMode);
++          }
+           UpdateLatencyTweak();
+           if (m_pRenderer)
+             m_pRenderer->Update();
+@@ -1130,7 +1191,7 @@ void CRenderManager::UpdateResolution()
 
  bool CRenderManager::IsSwitchGateOpen() const
  {
@@ -4365,7 +4545,7 @@ index fc0b886..cdb0903 100644
           std::chrono::system_clock::now() - m_videostarted > std::chrono::seconds(m_render_timeout);
  }
 
-@@ -1243,6 +1294,9 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+@@ -1243,6 +1304,9 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
    m.presentfield = displayField;
    m.presentmethod = presentmethod;
    m.pts = picture.pts;
@@ -4375,7 +4555,7 @@ index fc0b886..cdb0903 100644
    m_queued.push_back(m_free.front());
    m_free.pop_front();
    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
-@@ -1361,6 +1415,116 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
+@@ -1361,6 +1425,116 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
    return level;
  }
 
@@ -4492,7 +4672,7 @@ index fc0b886..cdb0903 100644
  void CRenderManager::PrepareNextRender()
  {
    if (m_queued.empty())
-@@ -1409,8 +1573,9 @@ void CRenderManager::PrepareNextRender()
+@@ -1409,8 +1583,9 @@ void CRenderManager::PrepareNextRender()
    if (!isPaused)
      renderPts += m_displayLatency;
 
@@ -4503,7 +4683,7 @@ index fc0b886..cdb0903 100644
 
    if (m_clockSync.m_enabled && !m_presenting)
    {
-@@ -1564,7 +1729,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
+@@ -1564,7 +1739,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
  {
    std::unique_lock lock(m_statelock);
 
@@ -4526,7 +4706,7 @@ index fc0b886..cdb0903 100644
      return UNKNOWN_RELEASE_LEAD_MS;
 
    // no lead until the display mode of a pending refresh switch is applied. A start picture the
-@@ -1586,6 +1765,9 @@ void CRenderManager::DiscardBuffer()
+@@ -1586,6 +1775,9 @@ void CRenderManager::DiscardBuffer()
 
    m_startSource = -1;
    m_startShowsAlone = false;
@@ -4536,7 +4716,7 @@ index fc0b886..cdb0903 100644
    while(!m_queued.empty())
    {
      m_discard.push_back(m_queued.front());
-@@ -1617,6 +1799,17 @@ void CRenderManager::CheckEnableClockSync()
+@@ -1617,6 +1809,17 @@ void CRenderManager::CheckEnableClockSync()
    int framesPerVsync = 1;
    const double displayFps = m_displayFps;
 
@@ -4609,7 +4789,7 @@ index 1fbe01c..ff697e8 100644
 
    std::deque<int> m_free;
 diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
-index 5076d7a..accdce7 100644
+index 5076d7a..0b9a44f 100644
 --- a/xbmc/windowing/amlogic/AMLDisplay.cpp
 +++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
 @@ -6,6 +6,7 @@
@@ -4644,6 +4824,20 @@ index 5076d7a..accdce7 100644
    }
  }
 
+@@ -1381,11 +1388,12 @@ bool CAMLDisplay::aml_probe_resolutions(std::vector<RESOLUTION_INFO> &resolution
+         else
+           resolutions.push_back(res);
+
+-        // Add fractional frame rates: 23.976, 29.97 and 59.94 Hz
++        // Add fractional frame rates: 23.976, 29.97, 47.952 and 59.94 Hz
+         switch ((int)res.fRefreshRate)
+         {
+           case 24:
+           case 30:
++          case 48:
+           case 60:
+             res.fRefreshRate = FractionalRate(res.fRefreshRate);
+             res.strMode       = StringUtils::Format("{:d}x{:d} @ {:.2f}{} - Full Screen", res.iScreenWidth, res.iScreenHeight, res.fRefreshRate,
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
 index 5f781c0..1b88e62 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp

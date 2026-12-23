@@ -212,21 +212,46 @@ int main(int argc,char** argv)
             assert(out[k][y*dst.stride[k]+x]==(x>=2*w?0:1+k*2+((x>=w)!=reverse)));
       }
     }
+  assert(AM9::CadenceMatch(48000.0/1001,AM9::Target(24000.0/1001,true)));
+  assert(!AM9::CadenceMatch(48.0,AM9::Target(24000.0/1001,true)));
+  assert(!AM9::CadenceMatch(60.0,AM9::Target(24.0,true)));
   for (auto fps:{24000.0/1001,24.0,25.0,30000.0/1001,30.0})
   {
-    double next=0;
-    int frames=0;
-    for (int i=0;i<2400;++i)
+    for(bool doubled:{false,true})
     {
-      double end=std::round((i+1)*1000.0/fps)*1000;
-      while (AM9::Due(next,end))
+      const auto target=AM9::Target(fps,doubled);
+      double next=0;
+      int frames=0;
+      for (int i=0;i<2400;++i)
       {
-        next+=1000000.0/AM9::Target(fps);
-        ++frames;
+        double end=std::round((i+1)*1000.0/fps)*1000;
+        while (AM9::Due(next,end))
+        {
+          next+=1000000.0/target;
+          ++frames;
+        }
       }
+      assert(frames==std::lround(2400*target/fps));
+      if(doubled)
+      {
+        assert(frames==4800);
+        AM9::MVCClock clock;
+        const double period=1000000.0/target, source=1000000.0/fps;
+        for(int n=0;n<4800;++n)
+        {
+          const double t=n*period;
+          const double pair=std::round((n/2)*source/1000.0)*1000.0;
+          const double end=std::round((n/2+1)*source/1000.0)*1000.0;
+          const auto sample=clock.Sample(t+(n%3-1)*1500.0,0,target,1,false,false);
+          assert(AM9::MVCPairDue(pair,sample));
+          assert(!AM9::MVCPairDue(end,sample));
+          const float phase=AM9::MVCPhase(sample,pair,end-pair);
+          if(n%2)assert(std::abs(phase-.5f)<.03f);
+          else assert(phase<.025f);
+        }
+      }
+      std::cout<<fps<<" to "<<target<<" : "<<frames<<" frames\n";
     }
-    assert(frames==std::lround(2400*AM9::Target(fps)/fps));
-    std::cout<<fps<<" to "<<AM9::Target(fps)<<" : "<<frames<<" frames\n";
   }
   std::ifstream input(argv[1],std::ios::binary);
   Bytes raw{std::istreambuf_iterator<char>(input),{}};
