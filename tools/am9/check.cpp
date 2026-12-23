@@ -39,6 +39,50 @@ int main(int argc,char** argv)
     signal.Update(Mode::Off,true,send);
     assert(writes.size()==6 && writes.back()=="3doff");
   }
+  for(bool nativeFirst:{true,false})
+  {
+    AM9::PackedSignal signal;
+    int writes=0;
+    auto write=[&]{++writes;return true;};
+    assert(!signal.Leaving());
+    assert(signal.Write("3dlr",true,write));
+    assert(signal.Leaving());
+    assert(!signal.Write("3doff",true,[]{return false;}));
+    assert(signal.Write("3doff",nativeFirst,write));
+    assert(signal.Write("3doff",!nativeFirst,write));
+    assert(writes==2);
+    assert(signal.Write("3dtb",true,write));
+    assert(signal.Write("3doff",true,write));
+    assert(writes==4);
+    assert(signal.Write("3dfp",false,write));
+    assert(!signal.Leaving());
+    assert(signal.Write("3doff",false,write));
+    assert(writes==6);
+  }
+  {
+    struct Frame {
+      int id{};
+      void CopyRef(const Frame& in){id=in.id;}
+      void Reset(){id=0;}
+    };
+    AM9::StereoLead<Frame> q;
+    Frame out;
+    for(int n:{1,5,6,3000})
+    {
+      int expected=1;
+      for(int i=1;i<=n;++i)
+      {
+        bool ready=q.Push(Frame{i},out);
+        assert(ready==(i>5));
+        if(ready) assert(out.id==expected++);
+      }
+      while(q.Pop(out)) assert(out.id==expected++);
+      assert(expected==n+1);
+    }
+    for(int i=1;i<=5;++i) assert(!q.Push(Frame{i},out));
+    q.Clear();
+    assert(!q.Pop(out));
+  }
   Edge264MvcFrame partial{};
   assert(AM9::ViewIndex(partial,0,false)==-1);
   uint8_t sample=1;

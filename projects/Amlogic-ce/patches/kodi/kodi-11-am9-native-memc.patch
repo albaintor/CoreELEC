@@ -396,10 +396,10 @@ index 0000000..7bf0cb4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..8df0e58
+index 0000000..7e6e040
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,629 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -410,6 +410,10 @@ index 0000000..8df0e58
 +#include "DVDVideoCodecAmlogic.h"
 +#include "AMLCodec.h"
 +#include "platform/linux/SysfsPath.h"
++extern "C"
++{
++#include <libavcodec/packet.h>
++}
 +#include <chrono>
 +#include <cerrno>
 +#include "utils/log.h"
@@ -443,6 +447,7 @@ index 0000000..8df0e58
 +  uint64_t currentId{}, streamId{serial.fetch_add(1)}, outputId{};
 +  bool cut{};
 +  VideoPicture a{}, b{};
++  StereoLead<VideoPicture> lead;
 +  double next{}, interval{}, source{};
 +  int level{}, eyes{1};
 +  bool reverse{}, drain{}, ended{}, pending{};
@@ -768,6 +773,7 @@ index 0000000..8df0e58
 +  }
 +  void Reset() override
 +  {
++    lead.Clear();
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -784,6 +790,7 @@ index 0000000..8df0e58
 +  }
 +  void Reopen() override
 +  {
++    lead.Clear();
 +    if (retrySoftware && vpu)
 +    {
 +      a.Reset();
@@ -838,9 +845,15 @@ index 0000000..8df0e58
 +    if (ended) Reset();
 +    if (nextMVC==DVD_NOPTS_VALUE && packet.iSize>0)
 +      nextMVC=packet.pts!=DVD_NOPTS_VALUE ? packet.pts : packet.dts;
-+    if (packet.iSize>0 && ++mvcPackets==1)
++    if (packet.iSize>0 && (++mvcPackets==1 || mvcPackets==120))
++    {
 +      CLog::Log(LOGINFO,"AM9 MEMC MVC software packet bytes={} extraLayer={} sideData={}",
 +                packet.iSize,packet.elSize,packet.iSideDataElems);
++      const auto* side=static_cast<const AVPacketSideData*>(packet.pSideData);
++      for (int i=0;side && i<packet.iSideDataElems;++i)
++        CLog::Log(LOGINFO,"AM9 MEMC MVC side type={} bytes={} blockAdditional={}",
++                  int(side[i].type),side[i].size,side[i].type==AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL);
++    }
 +    // A bad access unit is not EOF. Keep draining pictures already decoded.
 +    if (packet.iSize>0 && !stereo.Feed(packet.pData,packet.iSize,
 +                         packet.pts==DVD_NOPTS_VALUE?NO_TIME:std::llround(packet.pts)))
@@ -850,6 +863,19 @@ index 0000000..8df0e58
 +  }
 +
 +  VCReturn GetPicture(VideoPicture* out) override
++  {
++    if (!vpu || !mvc || !adla) return Produce(out);
++    VideoPicture nextPicture;
++    const auto ret=Produce(&nextPicture);
++    if (ret==VC_EOF && lead.Pop(*out)) return VC_PICTURE;
++    if (ret==VC_REOPEN || ret==VC_FLUSHED || ret==VC_ERROR) lead.Clear();
++    if (ret!=VC_PICTURE) return ret;
++    if (nextPicture.am9.outputId==1)
++      CLog::Log(LOGINFO,"AM9 MEMC MVC ADLA lookahead=5 output frames");
++    return lead.Push(nextPicture,*out) ? VC_PICTURE : VC_NONE;
++  }
++
++  VCReturn Produce(VideoPicture* out)
 +  {
 +    if (!pending)
 +    {
@@ -1329,13 +1355,14 @@ index 0000000..8e308ce
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..bee93e4
+index 0000000..098b804
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,124 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
++#include <array>
 +#include <atomic>
 +#include <cmath>
 +#include <cstdint>
@@ -1344,6 +1371,37 @@ index 0000000..bee93e4
 +
 +namespace AM9
 +{
++// Five output slots cover two source intervals at 23.976 -> 59.94.
++// Keep references, never copy pixels or wait for the NPU on the render thread.
++template<class Picture>
++class StereoLead
++{
++  std::array<Picture,5> slots{};
++  unsigned head{}, count{};
++public:
++  void Clear()
++  {
++    for(auto& slot:slots) slot.Reset();
++    head=count=0;
++  }
++  bool Pop(Picture& out)
++  {
++    if(!count) return false;
++    out.CopyRef(slots[head]);
++    slots[head].Reset();
++    head=(head+1)%slots.size();
++    --count;
++    return true;
++  }
++  bool Push(const Picture& in,Picture& out)
++  {
++    const bool ready=count==slots.size() && Pop(out);
++    slots[(head+count)%slots.size()].CopyRef(in);
++    ++count;
++    return ready;
++  }
++};
++
 +inline int AdlaMode(int requested,int eyes,double fps,bool adaptive)
 +{
 +  if (!adaptive || eyes!=2 || requested==0) return requested;
@@ -3030,16 +3088,54 @@ index 0000000..2a32740
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h
 new file mode 100644
-index 0000000..0205b04
+index 0000000..adc35e3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Hdmi.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,80 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <chrono>
++#include <mutex>
++#include <string_view>
 +
 +namespace AM9
 +{
++// RenderManager teardown and the native GUI stereo reset can run in either order.
++class PackedSignal
++{
++  using Clock=std::chrono::steady_clock;
++  std::mutex mutex;
++  bool packed{};
++  Clock::time_point released{};
++public:
++  bool Leaving()
++  {
++    std::lock_guard lock(mutex);
++    return packed || Clock::now()<released;
++  }
++
++  template<class Send>
++  bool Write(std::string_view command,bool memc,Send send)
++  {
++    std::lock_guard lock(mutex);
++    const bool off=command=="3doff";
++    if (off && Clock::now()<released) return true;
++    if (!send()) return false;
++    if (off)
++    {
++      if (packed) released=Clock::now()+std::chrono::seconds(2);
++      packed=false;
++    }
++    else
++    {
++      released={};
++      packed=command!="3dfp" && (memc || packed);
++    }
++    return true;
++  }
++};
++inline PackedSignal packedSignal;
++
 +class Hdmi3D
 +{
 +public:
@@ -3822,7 +3918,7 @@ index f719b5a..80e0a68 100644
 
      AVColorPrimaries m_srcPrimaries;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index fc0b886..ba1db67 100644
+index fc0b886..f0e7c35 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -35,6 +35,7 @@
@@ -3833,24 +3929,26 @@ index fc0b886..ba1db67 100644
  #include <memory>
  #include <mutex>
 
-@@ -44,6 +45,16 @@ namespace
+@@ -44,6 +45,18 @@ namespace
  {
  // the video start delay the player assumes for a renderer that cannot report its release lead
  constexpr double UNKNOWN_RELEASE_LEAD_MS = 100.0;
 +
 +bool SendAM9Stereo(const char* command)
 +{
-+  std::ofstream config("/sys/class/amhdmitx/amhdmitx0/config");
-+  config << command;
-+  config.close();
-+  const bool ok=!config.fail();
-+  CLog::Log(ok?LOGINFO:LOGWARNING,"AM9 MEMC HDMI command={} success={}",command,ok);
-+  return ok;
++  return AM9::packedSignal.Write(command,true,[&] {
++    std::ofstream config("/sys/class/amhdmitx/amhdmitx0/config");
++    config << command;
++    config.close();
++    const bool ok=!config.fail();
++    CLog::Log(ok?LOGINFO:LOGWARNING,"AM9 MEMC HDMI command={} success={}",command,ok);
++    return ok;
++  });
 +}
  } // namespace
 
  class CRenderManager::CPresentThread : public CThread
-@@ -90,6 +101,7 @@ CRenderManager::~CRenderManager()
+@@ -90,6 +103,7 @@ CRenderManager::~CRenderManager()
  {
    std::unique_lock threadLock(m_presentThreadLock);
    StopPresentThread();
@@ -3858,7 +3956,7 @@ index fc0b886..ba1db67 100644
    delete m_pRenderer;
  }
 
-@@ -130,6 +142,12 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
+@@ -130,6 +144,12 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
  bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
  {
 
@@ -3871,7 +3969,7 @@ index fc0b886..ba1db67 100644
    if (m_amdv_wait_delay == -1)
      m_amdv_wait_delay = aml_amdv_wait(picture.hdrType);
 
-@@ -140,6 +158,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+@@ -140,6 +160,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
      if (!m_bRenderGUI)
        return true;
 
@@ -3881,7 +3979,7 @@ index fc0b886..ba1db67 100644
      if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
          m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
      {
-@@ -188,6 +209,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
+@@ -188,6 +211,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
    {
      std::unique_lock lock(m_statelock);
      m_picture.SetParams(picture);
@@ -3889,7 +3987,7 @@ index fc0b886..ba1db67 100644
      m_fps = fps;
      m_orientation = orientation;
      m_NumberBuffers  = buffers;
-@@ -379,6 +401,18 @@ void CRenderManager::FrameMove()
+@@ -379,6 +403,18 @@ void CRenderManager::FrameMove()
        FrameWait(50ms);
      }
 
@@ -3908,7 +4006,7 @@ index fc0b886..ba1db67 100644
      if (!m_presenting)
        CheckEnableClockSync();
    }
-@@ -644,6 +678,9 @@ void CRenderManager::UnInit()
+@@ -644,6 +680,9 @@ void CRenderManager::UnInit()
    m_clockSync.Reset();
    m_dvdClock.GetVsyncPhase().SetPhasePeriod(0);
    m_picture.Reset();
@@ -3918,7 +4016,7 @@ index fc0b886..ba1db67 100644
    m_bRenderGUI = false;
    CServiceBroker::GetWinSystem()->GetGfxContext().SetHDRType(m_picture.hdrType);
 
-@@ -1061,6 +1098,7 @@ void CRenderManager::UpdateDisplayFps()
+@@ -1061,6 +1100,7 @@ void CRenderManager::UpdateDisplayFps()
    if (res == m_displayFpsResolution && !m_displayFpsStale)
      return;
 
@@ -3926,7 +4024,7 @@ index fc0b886..ba1db67 100644
    m_displayFpsResolution = res;
    m_displayFps = static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
    m_displayFpsStale = false;
-@@ -1130,7 +1168,7 @@ void CRenderManager::UpdateResolution()
+@@ -1130,7 +1170,7 @@ void CRenderManager::UpdateResolution()
 
  bool CRenderManager::IsSwitchGateOpen() const
  {
@@ -3958,3 +4056,81 @@ index 1fbe01c..83bf7e4 100644
    std::atomic_bool m_bTriggerUpdateResolution{false};
    bool m_bRenderGUI = true;
    bool m_renderedDebugOverlay = false;
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 5076d7a..accdce7 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -6,6 +6,7 @@
+  */
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <fstream>
+ #include <sys/ioctl.h>
+ #include <amcodec/codec.h>
+
+@@ -15,6 +16,7 @@
+ #include "linux/fb.h"
+ #include "rendering/RenderSystem.h"
+ #include "ServiceBroker.h"
++#include "cores/VideoPlayer/VideoRenderers/AM9Hdmi.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/AMLUtils.h"
+@@ -1136,8 +1138,13 @@ void CAMLDisplay::handle_display_stereo_mode(const RenderStereoMode stereo_mode)
+     }
+
+     CLog::Log(LOGDEBUG, "CAMLDisplay::{} setting new mode: {}", __FUNCTION__, command);
+-    CSysfsPath("/sys/class/amhdmitx/amhdmitx0/config", command);
+-    m_stereo_mode = stereo_mode;
++    if (AM9::packedSignal.Write(command, false, [&] {
++          std::ofstream config("/sys/class/amhdmitx/amhdmitx0/config");
++          config << command;
++          config.close();
++          return !config.fail();
++        }))
++      m_stereo_mode = stereo_mode;
+   }
+ }
+
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index 5f781c0..1b88e62 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -14,6 +14,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "platform/linux/SysfsPath.h"
+ #include "ServiceBroker.h"
++#include "cores/VideoPlayer/VideoRenderers/AM9Hdmi.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -171,6 +172,13 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+     __FUNCTION__,
+     res.iWidth, res.iHeight, res.iScreenWidth, res.iScreenHeight, res.fRefreshRate, res.dwFlags, nativeGUI);
+
++  // Packed stereo uses ordinary 2D scanout. Keep the EGL surface on return to
++  // the GUI only when every other display parameter is unchanged.
++  const bool leavePacked = stereo_mode == RenderStereoMode::OFF &&
++      (m_stereo_mode == RenderStereoMode::SPLIT_VERTICAL ||
++       m_stereo_mode == RenderStereoMode::SPLIT_HORIZONTAL) &&
++      AM9::packedSignal.Leaving();
++
+   // check if mode switch is needed
+   if (current_resolution.iWidth == res.iWidth && current_resolution.iHeight == res.iHeight &&
+       current_resolution.iScreenWidth == res.iScreenWidth &&
+@@ -180,8 +188,14 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+           (res.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+       m_bWindowCreated && nativeGUI == m_nativeGUI && !force_mode_switch_by_hdr &&
+       !force_mode_switch_by_hotplug && !force_mode_switch_by_fractional_rate &&
+-      !force_mode_switch_by_stereo_mode)
++      (!force_mode_switch_by_stereo_mode || leavePacked))
+   {
++    if (leavePacked)
++    {
++      m_amlDisplay->handle_display_stereo_mode(stereo_mode);
++      m_stereo_mode = stereo_mode;
++      CLog::Log(LOGINFO, "AM9 MEMC GUI 2D restored without EGL recreation");
++    }
+     CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: No need to create a new window", __FUNCTION__);
+     return true;
+   }
