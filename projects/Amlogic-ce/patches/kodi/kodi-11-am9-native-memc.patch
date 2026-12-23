@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..09b220d 100644
+index a3b7215..341d37f 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,47 @@ msgstr ""
+@@ -26264,3 +26264,62 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -49,6 +49,21 @@ index a3b7215..09b220d 100644
 +
 +msgctxt "#39861"
 +msgid "Choose one interpolated frame per source interval (47.952/48/50/59.94/60 fps) when the HDMI display supports the matching refresh rate. Otherwise use the standard 60 fps mode. Applies to MEMC 2D and 3D on the next playback."
++msgstr ""
++
++#. MEMC notification. {0} is a refresh rate in Hz
++msgctxt "#39862"
++msgid "The display does not offer a {0:.3f} Hz mode: 60 Hz is used"
++msgstr ""
++
++#. MEMC notification. {0} is a refresh rate in Hz
++msgctxt "#39863"
++msgid "Enable the {0:.3f} Hz mode in the whitelist: 60 Hz is used"
++msgstr ""
++
++#. MEMC notification. {0} is a refresh rate in Hz
++msgctxt "#39864"
++msgid "Enable refresh rate adjustment to use {0:.3f} Hz"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
 index 62710ba..5cfd789 100755
@@ -394,10 +409,10 @@ index 0000000..5c02d5a
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
 new file mode 100644
-index 0000000..cf8d2ee
+index 0000000..03470db
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Cadence.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,99 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +
@@ -417,7 +432,7 @@ index 0000000..cf8d2ee
 +// MEMC outputs packed SBS/TAB over ordinary progressive HDMI timings.
 +// Prefer a full UHD canvas; use a 1080p mode if it is the only allowed
 +// matching timing. Never invent timings or choose a frame-packed mode.
-+inline RESOLUTION FindCadenceResolution(double target)
++inline RESOLUTION FindCadenceResolution(double target,bool filter=true)
 +{
 +  auto& gfx=CServiceBroker::GetWinSystem()->GetGfxContext();
 +  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -436,7 +451,7 @@ index 0000000..cf8d2ee
 +       mode.iScreenWidth<1920 || mode.iScreenHeight<1080 ||
 +       !CadenceMatch(mode.fRefreshRate,target))
 +      continue;
-+    if(!whitelist.empty())
++    if(filter && !whitelist.empty())
 +    {
 +      const auto name=display.GetStringFromRes(candidate);
 +      if(std::none_of(whitelist.begin(),whitelist.end(),
@@ -458,6 +473,18 @@ index 0000000..cf8d2ee
 +  double fps;
 +  bool doubled;
 +};
++
++// The doubled mode falls back to 60 Hz when it cannot be displayed. Return
++// the message which tells the user what to change, 0 when it is available.
++inline int CadenceProblem(double target)
++{
++  const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
++  if(settings->GetInt("videoplayer.am9memccadence")!=1)return 0;
++  if(settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE)==ADJUST_REFRESHRATE_OFF)
++    return CadenceMatch(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS(),target)?0:39864;
++  if(FindCadenceResolution(target)!=RES_INVALID)return 0;
++  return FindCadenceResolution(target,false)!=RES_INVALID?39863:39862;
++}
 +
 +inline CadenceChoice PlaybackCadence(double source)
 +{
@@ -487,10 +514,10 @@ index 0000000..cf8d2ee
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..51fd4d1
+index 0000000..f9a23bb
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,793 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -501,7 +528,12 @@ index 0000000..51fd4d1
 +#include "DVDVideoCodecFFmpeg.h"
 +#include "DVDVideoCodecAmlogic.h"
 +#include "AMLCodec.h"
++#include "ServiceBroker.h"
++#include "dialogs/GUIDialogKaiToast.h"
 +#include "platform/linux/SysfsPath.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "utils/StringUtils.h"
 +extern "C"
 +{
 +#include <libavcodec/packet.h>
@@ -525,7 +557,11 @@ index 0000000..51fd4d1
 +  bool mvc{}, doubleRate{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{}, prepUs{}, syncUs{};
-+  unsigned prepCount{}, captureMisses{};
++  unsigned prepCount{}, captureMisses{}, captureStarved{};
++  unsigned disposable{}, skipped{};
++  int nalLength{};
++  MVCSkip skip;
++  double lastDisposable{DVD_NOPTS_VALUE};
 +  std::chrono::steady_clock::time_point captureWindow{};
 +  uint64_t cutSampleId{};
 +  std::vector<uint8_t> cutSamples;
@@ -540,6 +576,7 @@ index 0000000..51fd4d1
 +  std::unique_ptr<Adla> adla;
 +  std::vector<std::shared_ptr<AdlaFlow>> fields;
 +  inline static std::atomic<uint64_t> serial{1};
++  inline static std::atomic<int> cadenceProblem{};
 +  uint64_t currentId{}, streamId{serial.fetch_add(1)}, outputId{};
 +  bool cut{};
 +  VideoPicture a{}, b{};
@@ -672,7 +709,14 @@ index 0000000..51fd4d1
 +    }
 +    if (ret==VC_ERROR || ret==VC_REOPEN || (ret==VC_FLUSHED && !frames))
 +      return Fallback(-EIO);
-+    if (ret!=VC_PICTURE) {++captureMisses;return ret;}
++    if (ret!=VC_PICTURE)
++    {
++      // VC_BUFFER asks for more data. Any other miss waits for the decoder
++      // while its compressed buffer is full.
++      ++captureMisses;
++      if (ret==VC_BUFFER) ++captureStarved;
++      return ret;
++    }
 +    if (!raw.videoBuffer) return Fallback(-ENODATA);
 +    auto* aml=static_cast<CAMLVideoBuffer*>(raw.videoBuffer);
 +    if (!aml->m_amlCodec) return Fallback(-ENODEV);
@@ -744,11 +788,23 @@ index 0000000..51fd4d1
 +                  measured/std::max(seconds,.001),DVD_TIME_BASE/source,captureMisses,
 +                  prepCount?double(prepUs)/1000.0/prepCount:0.,
 +                  prepCount?double(syncUs)/1000.0/prepCount:0.);
++        if(mvc)
++        {
++          const auto line=[](const char* path){
++            auto value=CSysfsPath(path).Get<std::string>().value_or("unavailable");
++            return value.substr(0,value.find('\n'));
++          };
++          CLog::Log(LOGINFO,"AM9 VPU MVC decoder waiting={} starved={} skipped={}/{} media/s={:.2f} clock={} ddr={}",
++                    captureMisses-captureStarved,captureStarved,skipped,disposable,
++                    (measured+skipped)/std::max(seconds,.001),
++                    line("/sys/class/vdec/clock_level"),line("/sys/class/aml_ddr/bandwidth"));
++        }
 +      }
 +      captureWindow=now;
 +      measured=0;
 +      captureUs=prepUs=syncUs=0;
-+      prepCount=captureMisses=0;
++      prepCount=captureMisses=captureStarved=0;
++      skipped=disposable=0;
 +    }
 +    return VC_PICTURE;
 +  }
@@ -792,6 +848,20 @@ index 0000000..51fd4d1
 +  // driver's twelve DMA destinations at the moment of the next capture.
 +  unsigned GetAllowedReferences() override {return 6;}
 +  bool ClockedMVC() const {return vpu && mvc;}
++  // Decide before the firmware spends time on the picture. Only at normal
++  // speed, once the startup reservoir is out and its own stream is on screen.
++  bool Skip(const DemuxPacket& packet)
++  {
++    double shown=0.0;
++    if (!mvc || !lead.Started() || !a.videoBuffer || drain || speed!=DVD_PLAYSPEED_NORMAL ||
++        packet.pts==DVD_NOPTS_VALUE || !mvcPresented.Read(streamId,shown) ||
++        !MVC::Disposable(packet.pData,packet.iSize,nalLength))
++      return false;
++    if (packet.pts!=lastDisposable) {lastDisposable=packet.pts;++disposable;}
++    if (!skip.Take(packet.pts,a.pts-shown,source)) return false;
++    ++skipped;
++    return true;
++  }
 +  void MarkClocked(VideoPicture& p)
 +  {
 +    if(!ClockedMVC())return;
@@ -814,6 +884,7 @@ index 0000000..51fd4d1
 +    interval=DVD_TIME_BASE/cadence.fps;
 +    source=DVD_TIME_BASE/fps;
 +    mvc=IsMVC(h);
++    nalLength=mvc && !AnnexMVC(h)?(h.extradata.GetData()[4]&3)+1:0;
 +    tab=IsTAB(h);
 +    bottomFirst=h.stereo_mode=="bottom_top";
 +    swapEyes=h.stereo_mode=="right_left" && !mvc;
@@ -899,6 +970,15 @@ index 0000000..51fd4d1
 +    CLog::Log(LOGINFO,"AM9 MEMC cadence requested={} selected={} source={:.3f} target={:.3f}",
 +              settings->GetInt("videoplayer.am9memccadence")==1?"2x":"60",
 +              doubleRate?"2x":"60",fps,cadence.fps);
++    if(const int problem=CadenceProblem(Target(fps,true)))
++    {
++      const auto& strings=CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++      const auto text=StringUtils::Format(strings.Get(problem),Target(fps,true));
++      CLog::Log(LOGWARNING,"AM9 MEMC cadence 2x unavailable: {}",text);
++      if(cadenceProblem.exchange(problem)!=problem)
++        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning,strings.Get(39858),text,8000,false);
++    }
++    else cadenceProblem=0;
 +    CLog::Log(LOGINFO,"AM9 MEMC GLES {} level {} source {:.3f} output {:.3f}",GetName(),level,fps,cadence.fps);
 +    return true;
 +  }
@@ -910,7 +990,9 @@ index 0000000..51fd4d1
 +    captureWindow={};
 +    measured=0;
 +    captureUs=prepUs=syncUs=0;
-+    prepCount=captureMisses=0;
++    prepCount=captureMisses=captureStarved=0;
++    skipped=disposable=0;
++    skip.Clear();
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -961,6 +1043,7 @@ index 0000000..51fd4d1
 +    if (softwareFailed) return true;
 +    if (vpu)
 +    {
++      if (Skip(packet)) return true;
 +      const bool accepted=vpu->AddData(packet);
 +      if (vpu->AM9OpenFailed()) return true; // keep the packet for VC_REOPEN
 +      if (mvc && !frames && vpu->AM9Started())
@@ -1085,8 +1168,9 @@ index 0000000..51fd4d1
 +        b.Reset();
 +        return VC_PICTURE;
 +      }
++      const bool spans=skip.Crossed(a.videoBuffer?a.pts:b.pts,b.pts);
 +      if (!a.videoBuffer || a.iWidth!=b.iWidth || a.iHeight!=b.iHeight ||
-+          b.pts-a.pts<source*0.5 || b.pts-a.pts>source*1.6)
++          b.pts-a.pts<source*0.5 || b.pts-a.pts>source*(spans?2.6:1.6))
 +      {
 +        // Preserve the original across a timestamp discontinuity; never
 +        // estimate motion between pictures on opposite sides of a seek.
@@ -1358,10 +1442,10 @@ index 0000000..2b9c0e4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
 new file mode 100644
-index 0000000..8e308ce
+index 0000000..4c489be
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,219 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "edge264/edge264mvc.h"
@@ -1549,14 +1633,44 @@ index 0000000..8e308ce
 +    return true;
 +  }
 +  bool End() { return edge264mvc_send_end(decoder)==0 && Receive(); }
++  // Neither view of this access unit is ever used as a reference. A zero
++  // length size means Annex B, as for Open().
++  static bool Disposable(const uint8_t* p,size_t n,int size)
++  {
++    if (!p || !n) return false;
++    bool base=false,dependent=false;
++    const auto unit=[&](const uint8_t* nal,size_t) {
++      const int type=nal[0]&31;
++      if (type==1 || type==14 || type==20)
++      {
++        base|=type==1;
++        dependent|=type==20;
++        return !(nal[0]&0x60);
++      }
++      // SEI, delimiters and filler. Anything else changes the decoder state.
++      return type==6 || type==9 || type==12 || type==24;
++    };
++    if (!size) return Annex(p,n,unit) && base && dependent;
++    while (n)
++    {
++      if (n<static_cast<size_t>(size)) return false;
++      const unsigned len=Read(p,size);
++      n-=size;
++      p+=size;
++      if (!len || len>n || !unit(p,len)) return false;
++      p+=len;
++      n-=len;
++    }
++    return base && dependent;
++  }
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..df83e64
+index 0000000..9efad50
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,277 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1681,6 +1795,68 @@ index 0000000..df83e64
 +      ++step;
 +    }
 +    return pts;
++  }
++};
++
++// Media time of the latest refresh, published by the renderer for the codec
++// that feeds it. A reader of another stream never sees a stale lead.
++struct MVCPresented
++{
++  std::atomic<int64_t> pts{};
++  std::atomic<uint64_t> stream{};
++  void Publish(uint64_t id,double at)
++  {
++    pts.store(std::llround(at),std::memory_order_relaxed);
++    stream.store(id,std::memory_order_release);
++  }
++  bool Read(uint64_t id,double& at) const
++  {
++    if(stream.load(std::memory_order_acquire)!=id)return false;
++    at=static_cast<double>(pts.load(std::memory_order_relaxed));
++    return true;
++  }
++};
++inline MVCPresented mvcPresented;
++
++// The MVC firmware decodes close to real time. When it falls behind, the
++// startup lead drains, every pair arrives after its interval and nothing is
++// interpolated until the decoder happens to outrun the film again. Decoded
++// pictures cannot buy time back; an isolated non-reference access unit that
++// never reaches the decoder returns one source period, and the pair around
++// it is interpolated across two periods.
++class MVCSkip
++{
++  static constexpr double RESERVE=4.0;   // source periods, of six at startup
++  static constexpr unsigned SPACING=4;   // access units, 2 once pairs expire
++  std::vector<double> pending;           // skipped, not yet passed by the output
++  double seen{-1.0}, recent{-1.0e18};
++  unsigned since{SPACING};
++public:
++  void Clear(){*this=MVCSkip{};}
++  // The compressed buffer delays the effect by up to a second: count the
++  // skips which the decoder has not reached yet as already gained.
++  bool Take(double pts,double ahead,double source)
++  {
++    if(pts!=seen){seen=pts;++since;} // a full buffer offers the packet again
++    const double expected=ahead+pending.size()*source;
++    if(since<(expected<0.0?2:SPACING) || std::abs(pts-recent)<source*1.5 ||
++       expected>=RESERVE*source)
++      return false;
++    since=0;
++    recent=pts;
++    pending.push_back(pts);
++    return true;
++  }
++  // Retire the skips before this output, true if one of them lies in between.
++  bool Crossed(double from,double to)
++  {
++    bool inside=false;
++    pending.erase(std::remove_if(pending.begin(),pending.end(),[&](double pts){
++      if(pts>=to)return false;
++      inside|=pts>from;
++      return true;
++    }),pending.end());
++    return inside;
 +  }
 +};
 +
@@ -4397,7 +4573,7 @@ index f719b5a..90d390d 100644
 
      AVColorPrimaries m_srcPrimaries;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index fc0b886..371dfbd 100644
+index fc0b886..2767a02 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -7,6 +7,8 @@
@@ -4606,7 +4782,7 @@ index fc0b886..371dfbd 100644
    m_queued.push_back(m_free.front());
    m_free.pop_front();
    m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
-@@ -1361,6 +1425,118 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
+@@ -1361,6 +1425,119 @@ int CRenderManager::WaitForBuffer(volatile std::atomic_bool& bStop,
    return level;
  }
 
@@ -4653,6 +4829,7 @@ index fc0b886..371dfbd 100644
 +  const double sample=m_mvcClock.Sample(clock+latency,anchor,
 +                                         display>0.0?display:first.mvcFps,
 +                                         first.mvcStream,paused,m_forceNext);
++  AM9::mvcPresented.Publish(first.mvcStream,sample);
 +
 +  int chosen=-1;
 +  if (!m_queued.empty() && (m_forceNext || !paused || active<0))
@@ -4725,7 +4902,7 @@ index fc0b886..371dfbd 100644
  void CRenderManager::PrepareNextRender()
  {
    if (m_queued.empty())
-@@ -1409,8 +1585,9 @@ void CRenderManager::PrepareNextRender()
+@@ -1409,8 +1586,9 @@ void CRenderManager::PrepareNextRender()
    if (!isPaused)
      renderPts += m_displayLatency;
 
@@ -4736,7 +4913,7 @@ index fc0b886..371dfbd 100644
 
    if (m_clockSync.m_enabled && !m_presenting)
    {
-@@ -1564,7 +1741,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
+@@ -1564,7 +1742,21 @@ std::optional<double> CRenderManager::GetReleaseLead()
  {
    std::unique_lock lock(m_statelock);
 
@@ -4759,7 +4936,7 @@ index fc0b886..371dfbd 100644
      return UNKNOWN_RELEASE_LEAD_MS;
 
    // no lead until the display mode of a pending refresh switch is applied. A start picture the
-@@ -1586,6 +1777,9 @@ void CRenderManager::DiscardBuffer()
+@@ -1586,6 +1778,9 @@ void CRenderManager::DiscardBuffer()
 
    m_startSource = -1;
    m_startShowsAlone = false;
@@ -4769,7 +4946,7 @@ index fc0b886..371dfbd 100644
    while(!m_queued.empty())
    {
      m_discard.push_back(m_queued.front());
-@@ -1617,6 +1811,17 @@ void CRenderManager::CheckEnableClockSync()
+@@ -1617,6 +1812,17 @@ void CRenderManager::CheckEnableClockSync()
    int framesPerVsync = 1;
    const double displayFps = m_displayFps;
 

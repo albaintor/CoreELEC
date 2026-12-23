@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 using Bytes=std::vector<uint8_t>;
 void pack(Bytes& out,const Bytes& data,int len)
 {
@@ -176,6 +177,87 @@ int main(int argc,char** argv)
         std::cout<<"MVC 5s rate="<<rate<<" primed="<<prime
                  <<" expired="<<expired<<" intermediate="<<intermediate<<std::endl;
       }
+    }
+    // The decoder rates of two field logs, in pairs per second and windows
+    // of ten seconds. Every other access unit is a non-reference picture and
+    // the compressed buffer holds a second of film ahead of the decoder.
+    for(const bool skipping:{false,true})
+      for(const double backlog:{0.,12.})
+      {
+        const double rates[]={22.38,22.81,23.58,22.20,23.54,24.11,24.38,24.77};
+        AM9::MVCSkip skip;
+        AM9::MVCClock replay;
+        std::vector<int> fed;
+        size_t decoded=0;
+        int packet=0,newest=-1,skips=0,longest=1;
+        double ready=0.;
+        std::vector<std::pair<int,int>> pairs;
+        unsigned ticks=0,smooth=0,late=0;
+        const double begin=6.e6/22.38-backlog*source;
+        for(double t=0;t<80.e6;t+=1000.)
+        {
+          const double shown=t-begin;
+          const bool started=t>6.e6/22.38;
+          while(fed.size()<decoded+24)
+          {
+            if(skipping && started && packet%2 && newest>=0 &&
+               skip.Take(packet*source,newest*source-shown,source)){++skips;++packet;continue;}
+            fed.push_back(packet++);
+          }
+          // Backpressure: the renderer accepts six pairs ahead of the clock.
+          if(t>=ready && (!started || newest*source<shown+6.*source))
+          {
+            const int next=fed[decoded++];
+            const bool spans=skip.Crossed(newest*source,next*source);
+            if(newest>=0)
+            {
+              assert(next-newest==1 || (spans && next-newest==2));
+              longest=std::max(longest,next-newest);
+              pairs.emplace_back(newest,next);
+            }
+            newest=next;
+            ready=t+1.e6/rates[std::min<int>(7,int(t/10.e6))];
+          }
+          if(started && std::floor(shown/period)!=std::floor((shown-1000.)/period))
+          {
+            const double at=replay.Sample(shown,0.,fps,1,false,false);
+            int k=-1;
+            for(int i=int(pairs.size())-1;i>=0 && k<0;--i)
+              if(AM9::MVCPairDue(pairs[i].first*source,at))k=i;
+            if(k<0)continue;
+            ++ticks;
+            if(at>pairs[k].second*source+1000.)++late;
+            else ++smooth;
+          }
+        }
+        const double share=double(smooth)/ticks;
+        std::cout<<"MVC slow decoder backlog="<<backlog<<" skipping="<<skipping<<" on time="
+                 <<100.*share<<"% skipped="<<skips<<" of "<<packet<<" longest interval="<<longest<<std::endl;
+        assert(ticks>4500);
+        if(!skipping)assert(share<.35 && !skips);
+        else assert(share>(backlog>0.?.93:.995) && skips<packet/12 && longest==2);
+      }
+    {
+      // No reserve is spent when the decoder keeps up, a refused packet is
+      // offered again without counting twice, and neighbours are never lost.
+      AM9::MVCSkip skip;
+      assert(!skip.Take(source,6.*source,source));
+      assert(skip.Take(source*3,0.,source));
+      for(int i=0;i<50;++i)assert(!skip.Take(source*4,0.,source));
+      assert(!skip.Take(source*5,0.,source));
+      assert(!skip.Take(source*6,0.,source));
+      assert(skip.Take(source*7,0.,source));
+      assert(!skip.Crossed(0.,source*2) && skip.Crossed(source*2,source*4));
+      assert(!skip.Crossed(source*4,source*6) && skip.Crossed(source*6,source*8));
+      assert(!skip.Crossed(source*6,source*8));
+      // Already late: every other access unit, never two neighbours.
+      assert(!skip.Take(source*8,-1.e6,source) && skip.Take(source*9,-1.e6,source));
+      assert(!skip.Take(source*10,-1.e6,source) && skip.Take(source*11,-1.e6,source));
+      AM9::MVCPresented shown;
+      double at=0.;
+      assert(!shown.Read(3,at));
+      shown.Publish(3,1234.6);
+      assert(shown.Read(3,at) && at==1235. && !shown.Read(4,at));
     }
     // Seek resets the origin and pauses freeze the chosen source time.
     assert(clock.Sample(origin-5000000,origin-5000000,fps,2,false,true)==origin-5000000);
@@ -375,5 +457,68 @@ int main(int argc,char** argv)
       assert(mvc.subsets && mvc.extensions-before==32 && !mvc.rejected);
       mvc.Reset();
     }
+  }
+  {
+    // Drop every access unit that neither view references. The remaining
+    // pictures of both eyes must be bit exact.
+    std::vector<Bytes> units[2];
+    Bytes annex,avcc;
+    for(size_t i=4;i<nal.size();++i)
+    {
+      annex.insert(annex.end(),start.begin(),start.end());
+      annex.insert(annex.end(),nal[i].begin(),nal[i].end());
+      pack(avcc,nal[i],4);
+      if((nal[i][0]&31)!=20)continue;
+      units[0].push_back(std::move(annex));
+      units[1].push_back(std::move(avcc));
+      annex.clear();
+      avcc.clear();
+    }
+    std::map<int64_t,uint64_t> full;
+    for(const bool skipping:{false,true})
+    {
+      AM9::MVC mvc;
+      assert(mvc.Open(cfg.data(),cfg.size(),false));
+      size_t compared=0,dropped=0;
+      auto read=[&] {
+        for(;!mvc.ready.empty();mvc.Pop())
+        {
+          const auto& f=mvc.ready.front();
+          uint64_t hash=1469598103934665603ull;
+          for(int v=0;v<2;++v)
+            for(int c=0;c<3;++c)
+              for(int y=0;y<(c?f.height_C:f.height_Y);++y)
+                for(int x=0;x<(c?f.width_C:f.width_Y);++x)
+                  hash=(hash^f.views[v].planes[c][y*(c?f.stride_C:f.stride_Y)+x])*1099511628211ull;
+          if(!skipping)full[f.views[0].pts]=hash;
+          else{assert(full.at(f.views[0].pts)==hash);++compared;}
+        }
+      };
+      for(size_t i=0;i<units[1].size();++i)
+      {
+        const bool free=AM9::MVC::Disposable(units[1][i].data(),units[1][i].size(),4);
+        assert(free==AM9::MVC::Disposable(units[0][i].data(),units[0][i].size(),0));
+        if(free && skipping){++dropped;continue;}
+        assert(mvc.Feed(units[1][i].data(),units[1][i].size(),int64_t(i)));
+        read();
+      }
+      assert(mvc.End());
+      read();
+      if(skipping)
+      {
+        std::cout<<"MVC skipped "<<dropped<<" of "<<units[1].size()<<" access units, "
+                 <<compared<<" remaining stereo pairs bit exact"<<std::endl;
+        assert(dropped>units[1].size()/3 && compared==units[1].size()-dropped);
+      }
+      else assert(full.size()==units[1].size());
+    }
+    // One view alone, a truncated size and a reference must all be kept.
+    const uint8_t lone[]={0,0,0,2,1,9}, cut[]={0,0,0,9,1,9};
+    const uint8_t both[]={0,0,0,2,1,9,0,0,0,2,20,9}, ref[]={0,0,0,2,1,9,0,0,0,2,0x34,9};
+    const uint8_t state[]={0,0,0,2,8,9,0,0,0,2,1,9,0,0,0,2,20,9};
+    assert(AM9::MVC::Disposable(both,sizeof both,4));
+    assert(!AM9::MVC::Disposable(lone,sizeof lone,4) && !AM9::MVC::Disposable(cut,sizeof cut,4));
+    assert(!AM9::MVC::Disposable(ref,sizeof ref,4) && !AM9::MVC::Disposable(state,sizeof state,4));
+    assert(!AM9::MVC::Disposable(nullptr,0,4) && !AM9::MVC::Disposable(both,sizeof both,0));
   }
 }
