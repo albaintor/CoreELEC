@@ -144,10 +144,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..df4133d
+index 0000000..c37a5d6
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,366 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Align.h"
@@ -237,7 +237,7 @@ index 0000000..df4133d
 +  std::atomic<bool> healthy{true};
 +  const int W,H;
 +  const bool exact;
-+  // Aligned vectors for the stereo midpoint model only.
++  // Aligned vectors for the midpoint models, in 2D and hardware MVC.
 +  const bool refine;
 +  std::deque<Job> unaligned;
 +  std::condition_variable alignReady;
@@ -247,12 +247,11 @@ index 0000000..df4133d
 +  double prepMs{};
 +  std::thread worker;
 +  // The pair was submitted several source periods ahead: yield to the render
-+  // and audio threads. Pass the network vectors through when running late.
++  // and audio threads. Leave the network vectors to a pair when running late.
 +  void AlignWork()
 +  {
 +    setpriority(PRIO_PROCESS,0,5);
 +    Aligner aligner;
-+    std::vector<FlowHalf> out;
 +    unsigned completed=0,skipped=0;
 +    double sum=0,longest=0;
 +    for(;;)
@@ -274,20 +273,20 @@ index 0000000..df4133d
 +        const auto begin=Clock::now();
 +        const int gw=Aligner::Cells(job.width),gh=Aligner::Cells(job.height);
 +        const size_t cells=size_t(gw)*gh*4;
++        auto& out=field.vectors;
 +        out.resize(cells*job.eyes);
 +        for(int eye=0;eye<job.inputs;++eye)
 +          aligner.Run((*job.luma[0])[eye],(*job.luma[1])[eye],field.data.data()+eye*W*H*4,W,
 +                      job.fitX,job.fitY,job.width,job.height,out.data()+eye*cells);
 +        if(job.inputs<job.eyes)std::copy_n(out.data(),cells,out.data()+cells);
-+        field.data.assign(out.begin(),out.end());
 +        field.gridW=gw;
 +        field.gridH=gh;
++        field.aligned.store(true,std::memory_order_release);
 +        const double ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
 +        sum+=ms;
 +        longest=std::max(longest,ms);
 +        ++completed;
 +      }
-+      field.ready.store(true,std::memory_order_release);
 +      if(completed+skipped>=120)
 +      {
 +        CLog::Log(LOGINFO,"AM9 RIFE align avgMs={:.2f} maxMs={:.2f} late={}",
@@ -349,6 +348,7 @@ index 0000000..df4133d
 +        if(job.inputs<job.eyes)
 +          std::copy_n(field->data.data(),W*H*4,field->data.data()+W*H*4);
 +        if(job.inputs<job.eyes)field->pan[1]=field->pan[0];
++        field->ready.store(true,std::memory_order_release);
 +        if(job.luma[0] && job.luma[1])
 +        {
 +          Job next=job;
@@ -360,7 +360,6 @@ index 0000000..df4133d
 +          }
 +          alignReady.notify_one();
 +        }
-+        else field->ready.store(true,std::memory_order_release);
 +        sum+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
 +        if(++completed==1 || completed%120==0)
 +          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms inputs={} panEyes={}",
@@ -373,7 +372,7 @@ index 0000000..df4133d
 +  }
 +public:
 +  explicit Adla(int mode):W(mode==4?256:mode>=2?192:128),H(W/2),exact(mode==1 || mode==2),
-+    refine(mode==3 && access("/storage/.config/am9-no-align",F_OK)!=0)
++    refine(!exact && W>=192 && access("/storage/.config/am9-no-align",F_OK)!=0)
 +  {
 +    if(refine)alignment=std::thread(&Adla::AlignWork,this);
 +    worker=std::thread(&Adla::Work,this);
@@ -436,8 +435,8 @@ index 0000000..df4133d
 +        table[k][1]=std::clamp((center+delta)&~1,0,extent-2);
 +      }
 +    };
-+    // The renderer reads vectors in source pixels, on both eyes of a pair.
-+    const bool aligns=refine && clockedMVC && eyes==2;
++    // The alignment needs the luma of both pictures of a pair.
++    const bool aligns=refine && (eyes==1 || clockedMVC);
 +    std::shared_ptr<StereoLuma> luma,firstLuma;
 +    if(aligns)
 +    {
@@ -2272,10 +2271,10 @@ index 0000000..686d4c5
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..88b3f1f
+index 0000000..2389266
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,393 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -2632,9 +2631,12 @@ index 0000000..88b3f1f
 +  bool exact{};
 +  std::atomic<bool> ready{false};
 +  std::array<std::array<float,3>,2> pan{};
-+  // Set when data holds source pixel vectors on this grid for each eye.
-+  int gridW{},gridH{};
 +  std::vector<FlowHalf> data;
++  // Source pixel vectors for each eye on their own grid. Published after
++  // data, which stays valid: a pair due earlier keeps the network vectors.
++  std::atomic<bool> aligned{false};
++  int gridW{},gridH{};
++  std::vector<FlowHalf> vectors;
 +};
 +
 +struct Image
@@ -3399,10 +3401,10 @@ index 0000000..e68b298
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..406f044
+index 0000000..74e8854
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,1060 @@
+@@ -0,0 +1,1061 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -3502,7 +3504,7 @@ index 0000000..406f044
 +  // Alternate reconstruction targets while Kodi samples the previous image.
 +  Tex external[2],trajectory[2];
 +  Pass stabilize,guide;
-+  Tex coarse[2];
++  Tex coarse[2],vectors[2];
 +  const FlowHalf* adlaData{};
 +  // Nonzero when adlaData holds aligned vectors on this grid for each eye.
 +  int gridW{},gridH{};
@@ -3529,7 +3531,7 @@ index 0000000..406f044
 +  int adlaWidth{128};
 +  bool adlaExact{},externalExact{};
 +  bool useExternal{},reportedAdla{};
-+  unsigned used{},missed{};
++  unsigned used{},missed{},refined{};
 +  Tex src[3][3],targets[2][3],flow,clean,seeds;
 +  int writeIndex{};
 +  int nextSlot{};
@@ -3608,9 +3610,10 @@ index 0000000..406f044
 +    for(auto& t:external)t.Clear();
 +    for(auto& t:trajectory)t.Clear();
 +    for(auto& t:coarse)t.Clear();
++    for(auto& t:vectors)t.Clear();
 +    guide.Clear();
 +    stabilize.Clear();
-+    externalExact=reportedAdla=useExternal=fieldAligned=false;used=missed=0;
++    externalExact=reportedAdla=useExternal=fieldAligned=false;used=missed=refined=0;
 +    directions.Clear();refine.Clear();
 +    seeds.Clear();scan.Clear();
 +    clean.Clear();filter.Clear();flow.Clear();net.Clear();search.Clear();warp.Clear();compose.Clear();
@@ -3926,7 +3929,7 @@ index 0000000..406f044
 + color=vec4(mix(x,y,blend));
 +})",error))return false;
 +    // One eye at a time, from vectors aligned on the source pictures.
-+    if(eyes==2 && !compose.Init(R"(
++    if(!compose.Init(R"(
 +uniform sampler2D a,b,flow,av,bv;
 +uniform vec2 size,outputSize;
 +uniform float phase,eye;
@@ -4341,7 +4344,7 @@ index 0000000..406f044
 +    {
 +      useExternal=adlaData && !rifeReady && level==1;
 +      externalExact=useExternal && adlaExact;
-+      fieldAligned=useExternal && gridW>0 && eyes==2 && !adlaExact;
++      fieldAligned=useExternal && gridW>0 && !adlaExact;
 +      stage=useExternal?"ADLA flow upload":rifeReady?"RIFE inference":"motion search";
 +      if(useExternal)
 +      {
@@ -4354,7 +4357,7 @@ index 0000000..406f044
 +          glActiveTexture(GL_TEXTURE0);
 +          if(fieldAligned)
 +          {
-+            auto& t=trajectory[eye];
++            auto& t=vectors[eye];
 +            if(t.id && (t.w!=gridW || t.h!=gridH))t.Clear();
 +            if(!t.id)t.Init(gridW,gridH,GL_RGBA16F);
 +            glBindTexture(GL_TEXTURE_2D,t.id);
@@ -4449,7 +4452,7 @@ index 0000000..406f044
 +        for(int eye=0;eye<passes;++eye)
 +        {
 +          if(fieldAligned)glUniform1f(warp.Loc("eye"),eye);
-+          warp.Bind("flow",2,useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
++          warp.Bind("flow",2,fieldAligned?vectors[eye]:useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
 +          glViewport(eye*extent,0,extent,output[p].h);
 +          glDrawArrays(GL_TRIANGLES,0,3);
 +        }
@@ -4946,7 +4949,7 @@ index 2df1152..883e841 100644
    // Feature support
    virtual bool SupportsMultiPassRendering() = 0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..2fda103 100644
+index 92b060b..31ba361 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -4995,7 +4998,7 @@ index 92b060b..2fda103 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,287 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,289 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -5052,11 +5055,12 @@ index 92b060b..2fda103 100644
 +    const int aw=meta.adla?meta.adla->width:128;
 +    m_am9->adlaWidth=aw;
 +    if(!endpoint && (aw==128 || aw==192 || aw==256) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
-+       meta.adla->data.size()==size_t(meta.views)*(meta.adla->gridW?meta.adla->gridW*meta.adla->gridH*4:aw*aw*2))
++       meta.adla->data.size()==size_t(meta.views)*aw*aw*2)
 +    {
-+      m_am9->adlaData=meta.adla->data.data();
-+      m_am9->gridW=meta.adla->gridW;
-+      m_am9->gridH=meta.adla->gridH;
++      const bool aligned=meta.adla->aligned.load(std::memory_order_acquire);
++      m_am9->adlaData=aligned?meta.adla->vectors.data():meta.adla->data.data();
++      m_am9->gridW=aligned?meta.adla->gridW:0;
++      m_am9->gridH=aligned?meta.adla->gridH:0;
 +      m_am9->pan=meta.adla->pan;
 +    }
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
@@ -5135,6 +5139,7 @@ index 92b060b..2fda103 100644
 +        if(meta.useAdla && synthesis>.025f)
 +        {
 +          if(g.useExternal)++g.used;else ++g.missed;
++          if(g.useExternal && g.fieldAligned)++g.refined;
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
@@ -5150,7 +5155,7 @@ index 92b060b..2fda103 100644
 +          g.windowId=drawId;
 +          g.filmRepeats=0;
 +          g.total=g.count=g.late=g.held=g.redrawn=0;
-+          g.used=g.missed=0;
++          g.used=g.missed=g.refined=0;
 +          g.maxGap=0;
 +          CLog::Log(LOGINFO,"AM9 GLES ready level={} views={} {}x{} adaptive={} fine={}",quality,
 +                    meta.views,slot.image.width,slot.image.height,g.adaptive,g.Depth());
@@ -5187,7 +5192,7 @@ index 92b060b..2fda103 100644
 +                        g.held,g.redrawn,g.WarpExtent(g.width,2*g.views),g.WarpExtent(g.height,2),meta.outputId);
 +            if(meta.useAdla)
 +            {
-+              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={} historyPairs={} eyeReuse={}",g.used,g.missed,g.historyPairs,g.eyeReuse);
++              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} aligned={} fallbackFast={} historyPairs={} eyeReuse={}",g.used,g.refined,g.missed,g.historyPairs,g.eyeReuse);
 +              if(g.dma.imported || g.dma.copied)
 +                CLog::Log(LOGINFO,"AM9 GLES DMA-BUF imported={} uploaded={} noSlot={} disabled={} reused={} retry={}",
 +                          g.dma.imported,g.dma.copied,g.dma.fallback,g.dma.disabled || g.skipImport,g.dma.reused,g.dma.reuseFailed);
@@ -5207,7 +5212,7 @@ index 92b060b..2fda103 100644
 +                g.projectionOnly=true;
 +                CLog::Log(LOGINFO,"AM9 GLES reducing refinement, retaining ADLA trajectories");
 +              }
-+              g.used=g.missed=0;
++              g.used=g.missed=g.refined=0;
 +            }
 +            // Keep the source/NPU quality unchanged. Reduce only the stereo
 +            // warp raster when sustained skips prove the output is overloaded.
@@ -5284,7 +5289,7 @@ index 92b060b..2fda103 100644
    {
      return false;
    }
-@@ -1201,7 +1492,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1494,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -5294,7 +5299,7 @@ index 92b060b..2fda103 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1617,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1619,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 

@@ -98,21 +98,21 @@ auto pack=[&](const std::vector<float>& f){
 };
 // The codec aligns the packed vectors before the renderer receives them.
 std::vector<FlowHalf> aligned;
-auto refine=[&](const GPU::Frame* frames,int w,int h,const std::vector<float>& f){
+auto refine=[&](const GPU::Frame* frames,int w,int h,const std::vector<float>& f,int eyes=2){
   const FlowHalf* raw=pack(f);
   const int aw=gpu.adlaWidth;
-  const float ratio=AdlaAspect(w,h,2);
-  gpu.gridW=Aligner::Cells(w/2);
+  const float ratio=AdlaAspect(w,h,eyes);
+  gpu.gridW=Aligner::Cells(w/eyes);
   gpu.gridH=Aligner::Cells(h);
   const size_t cells=size_t(gpu.gridW)*gpu.gridH*4;
-  aligned.resize(2*cells);
+  aligned.resize(eyes*cells);
   Aligner aligner;
-  for(int eye=0;eye<2;++eye){
+  for(int eye=0;eye<eyes;++eye){
     EyeLuma luma[2];
     for(int i=0;i<2;++i)
-      luma[i].Build(frames[i].plane[0]+eye*w/2,frames[i].stride[0],w/2,h);
+      luma[i].Build(frames[i].plane[0]+eye*w/eyes,frames[i].stride[0],w/eyes,h);
     aligner.Run(luma[0],luma[1],raw+eye*aw*aw*2,aw,std::min(1.f,ratio),std::min(1.f,1.f/ratio),
-                w/2,h,aligned.data()+eye*cells);
+                w/eyes,h,aligned.data()+eye*cells);
   }
   return aligned.data();
 };
@@ -413,9 +413,9 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
 // The network reports no motion for a slow pan, below one of its pixels.
 // Recover it on the source pictures, for each eye separately, at every phase.
 // Two unrelated pictures must keep the vectors of the network.
-for(bool match:{true,false})
+for(int eyes:{1,2})for(bool match:{true,false})
 {
- constexpr int aw=192,w=2560,h=720;
+ const int aw=eyes==1?256:192,w=1280*eyes,h=720;
  const int pan[2]={7,-4};
  GPU::Frame frames[2];
  std::vector<uint8_t> data[2][3];
@@ -424,7 +424,7 @@ for(bool match:{true,false})
  };
  auto picture=[&](int x,int y,int eye,float t){return texel(x-pan[eye]*t+eye*400,y);};
  for(int i=0;i<2;++i){
-   frames[i].serial=2001+2*match+i;
+   frames[i].serial=2001+4*eyes+2*match+i;
    for(int p=0;p<3;++p){
      const int s=p?2:1;
      data[i][p].assign(w*h/s/s,128);
@@ -432,22 +432,22 @@ for(bool match:{true,false})
      frames[i].stride[p]=w/s;
    }
    for(int y=0;y<h;++y)for(int x=0;x<w;++x)
-     data[i][0][y*w+x]=std::lround(match || !i?picture(x%(w/2),y,x/(w/2),i):texel(y*3+900,x%(w/2)*5));
+     data[i][0][y*w+x]=std::lround(match || !i?picture(x%1280,y,x/1280,i):texel(y*3+900,x%1280*5));
  }
  gpu.lean=gpu.projectionOnly=true;
  gpu.adlaWidth=aw;
- std::vector<float> f(2*aw*aw*4);
- for(int eye=0;eye<2;++eye)for(int y=0;y<aw/2;++y)for(int x=0;x<aw;++x)
+ std::vector<float> f(eyes*aw*aw*4);
+ for(int eye=0;eye<eyes;++eye)for(int y=0;y<aw/2;++y)for(int x=0;x<aw;++x)
    f[4*(eye*aw*aw+2*aw*y+aw+x)]=.9f;
  for(float t:{.2f,.4f,.6f,.8f}){
-   gpu.adlaData=t==.2f?refine(frames,w,h,f):nullptr;
+   gpu.adlaData=t==.2f?refine(frames,w,h,f,eyes):nullptr;
    GLuint ids[3]{};
-   assert(gpu.Render(frames[0],frames[1],w,h,2,1,t,argv[1],ids));
+   assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,t,argv[1],ids));
    assert(gpu.fieldAligned);
-   for(int eye=0;eye<2;++eye){
+   for(int eye=0;eye<eyes;++eye){
      float vector[4]{};
-     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,gpu.trajectory[eye].id,0);
-     glReadPixels(gpu.trajectory[eye].w/2,gpu.trajectory[eye].h/2,1,1,GL_RGBA,GL_FLOAT,vector);
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,gpu.vectors[eye].id,0);
+     glReadPixels(gpu.vectors[eye].w/2,gpu.vectors[eye].h/2,1,1,GL_RGBA,GL_FLOAT,vector);
      if(!match){
        assert(std::hypot(vector[0],vector[1])<3.f);
        continue;
@@ -458,9 +458,9 @@ for(bool match:{true,false})
      glReadPixels(0,h/2,w,1,GL_RGBA,GL_UNSIGNED_BYTE,row.data());
      assert(glGetError()==GL_NO_ERROR);
      double error=0;
-     for(int x=32;x<w/2-32;++x)error+=std::abs(row[4*(eye*w/2+x)]-picture(x,h/2,eye,t));
-     error/=w/2-64;
-     std::cout<<"slow pan phase="<<t<<" eye="<<eye<<" vector="<<vector[0]<<" MAE="<<error<<std::endl;
+     for(int x=32;x<1280-32;++x)error+=std::abs(row[4*(eye*1280+x)]-picture(x,h/2,eye,t));
+     error/=1280-64;
+     std::cout<<"slow pan views="<<eyes<<" phase="<<t<<" eye="<<eye<<" vector="<<vector[0]<<" MAE="<<error<<std::endl;
      assert(error<1.);
    }
  }
