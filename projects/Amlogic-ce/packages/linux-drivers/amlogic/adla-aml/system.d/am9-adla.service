@@ -11,8 +11,7 @@ ConditionPathExists=!/dev/adla0
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecCondition=/bin/sh -c 'tr -cd "[:print:]" < /proc/device-tree/coreelec-dt-id | grep -qx s6_s905x5_ugoos_am9_pro'
-ExecStart=/bin/sh -c 'exec insmod /usr/lib/am9/adla_core.ko'
+ExecStart=/bin/sh /usr/lib/am9/load-adla
 TimeoutStartSec=10s
 
 [Install]

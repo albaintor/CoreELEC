@@ -25,6 +25,9 @@ typedef unsigned char u8;
 #define codec_mm_vmap(p,n) ((u8*)(p))
 #define codec_mm_unmap_phyaddr(p) ((void)0)
 #define codec_mm_dma_flush(p,n,d) ((void)0)
+#define module_param_named(name,value,type,perm)
+#define pr_info_once(...) ((void)0)
+#define pr_warn(...) ((void)0)
 #define __user
 #define u64_to_user_ptr(p) ((void*)(uintptr_t)(p))
 #define copy_to_user(p,s,n) (memcpy(p,s,n),0)
@@ -55,8 +58,13 @@ struct config_para_ex_s {
  struct {unsigned long addr;u32 w,h;} src_planes[3],dst_planes[3];
 };
 struct ge2d_context_s {struct config_para_ex_s *cfg;};
+static bool reject_direct;
+static unsigned direct_blits;
 static int ge2d_context_config_ex(struct ge2d_context_s *ctx,struct config_para_ex_s *c)
-{ctx->cfg=c;return 0;}
+{
+ if(reject_direct && (c->src_para.format&127)==GE2D_FORMAT_S8_Y) return -1;
+ ctx->cfg=c;return 0;
+}
 static void stretchblt_noalpha(struct ge2d_context_s *ctx,int sx,int sy,int sw,int sh,
                              int x,int y,int w,int h)
 {
@@ -64,6 +72,11 @@ static void stretchblt_noalpha(struct ge2d_context_s *ctx,int sx,int sy,int sw,i
  int stride=c->dst_para.width;
  assert(!sx && !sy && !y && sw<=1920 && sh<=2160 && x+w<=stride);
  int value=c->src_planes[0].addr+(c->dst_para.format&127);
+ if((c->src_para.format&127)==GE2D_FORMAT_S8_Y){
+   assert((c->dst_para.format&127)==GE2D_FORMAT_S8_Y && sw==w && sh==h);
+   assert(c->src_para.width==(u32)w && c->src_para.height==(u32)h);
+   ++direct_blits;
+ }
  for(int j=0;j<h;++j) memset((u8*)c->dst_planes[0].addr+j*stride+x,value,w);
 }
 #include <fcntl.h>
@@ -123,14 +136,20 @@ int main(void)
    struct vframe_s v={.width=w,.height=h,.plane_num=views==2?3:2,
       .type=views==2?VIDTYPE_MVC:VIDTYPE_VIU_NV21,.canvas0Addr=U32_MAX,.canvas1Addr=U32_MAX};
    for(int i=0;i<3;i++){
-     v.canvas0_config[i]=(struct canvas_s){.addr=10,.width=1920,.height=2160};
-     v.canvas1_config[i]=v.canvas0_config[i];v.canvas1_config[i].addr=20;
+     v.canvas0_config[i]=(struct canvas_s){.addr=10+i,.width=1920,.height=2160};
+     v.canvas1_config[i]=v.canvas0_config[i];v.canvas1_config[i].addr=20+i;
    }
    v.mem_sec=1;assert(am9_capture_frame(a,&v)==-EPERM);v.mem_sec=0;
    v.flag=VFRAME_FLAG_VIDEO_SECURE;assert(am9_capture_frame(a,&v)==-EPERM);v.flag=0;
    v.height=views==2?1090:2162;assert(am9_capture_frame(a,&v)==-ERANGE);v.height=h;
    v.type|=VIDTYPE_COMPRESS;assert(am9_capture_frame(a,&v)==-EOPNOTSUPP);v.type&=~VIDTYPE_COMPRESS;
+   unsigned prior=direct_blits;
+   // Exercise both the optimised and compatibility paths.
+   reject_direct=views==2 && swap;
    a->status=am9_capture_frame(a,&v);assert(!a->status);
+   assert(direct_blits-prior==(views==2 && !swap?6u:0u));
+   assert(a->planar_failed==(views==2 && swap));
+   reject_direct=false;
    struct am9_request r={1,vw,vh,views,(uintptr_t)dst};
    assert(am9_read(a,(unsigned long)&r)==-ESTALE);
    r.index=0;r.width=vw-32;

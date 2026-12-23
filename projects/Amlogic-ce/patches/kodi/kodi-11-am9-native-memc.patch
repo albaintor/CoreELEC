@@ -97,10 +97,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..dca280e
+index 0000000..fe050b3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,264 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Motion.h"
@@ -254,6 +254,10 @@ index 0000000..dca280e
 +    cv.notify_one();
 +    worker.join();
 +  }
++  bool Reuses(uint64_t id,int inputs) const
++  {
++    return previous && previousId==id && previous->size()==size_t(W)*H*6*inputs;
++  }
 +  std::vector<std::shared_ptr<AdlaFlow>> Submit(const Image& a,const Image& b,int width,int h,
 +      int eyes,double next,double interval,double start,double end,uint64_t idA,uint64_t idB,
 +      bool duplicate=false)
@@ -280,7 +284,7 @@ index 0000000..dca280e
 +    const auto prepStart=Clock::now();
 +    const size_t plane=size_t(W)*H*3;
 +    job.pixels=std::make_shared<std::vector<float>>(plane*2*job.inputs);
-+    const bool reuse=previous && previousId==idA && previous->size()==job.pixels->size();
++    const bool reuse=Reuses(idA,job.inputs);
 +    const int w=width/eyes;
 +    const float ratio=AdlaAspect(width,h,eyes);
 +    const float fitX=std::min(1.f,ratio),fitY=std::min(1.f,1.f/ratio);
@@ -363,10 +367,10 @@ index 0000000..dca280e
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..f96c7cb
+index 0000000..601c510
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,677 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -399,7 +403,11 @@ index 0000000..f96c7cb
 +  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
-+  int64_t captureUs{};
++  int64_t captureUs{}, prepUs{}, syncUs{};
++  unsigned prepCount{}, captureMisses{};
++  std::chrono::steady_clock::time_point captureWindow{};
++  uint64_t cutSampleId{};
++  std::vector<uint8_t> cutSamples;
 +  bool dmaEnabled{};
 +  unsigned dmaCount{}, mvcPackets{};
 +  std::chrono::steady_clock::time_point mvcStart{};
@@ -543,7 +551,7 @@ index 0000000..f96c7cb
 +    }
 +    if (ret==VC_ERROR || ret==VC_REOPEN || (ret==VC_FLUSHED && !frames))
 +      return Fallback(-EIO);
-+    if (ret!=VC_PICTURE) return ret;
++    if (ret!=VC_PICTURE) {++captureMisses;return ret;}
 +    if (!raw.videoBuffer) return Fallback(-ENODATA);
 +    auto* aml=static_cast<CAMLVideoBuffer*>(raw.videoBuffer);
 +    if (!aml->m_amlCodec) return Fallback(-ENODEV);
@@ -607,8 +615,19 @@ index 0000000..f96c7cb
 +    {
 +      CLog::Log(LOGINFO,"AM9 VPU GE2D active {}x{} views={} frames={} capture avg {:.2f} ms",
 +                w,h,mvc ? 2 : 1,frames,double(captureUs)/1000.0/measured);
++      const auto now=std::chrono::steady_clock::now();
++      if(captureWindow!=std::chrono::steady_clock::time_point{} && measured>0)
++      {
++        const double seconds=std::chrono::duration<double>(now-captureWindow).count();
++        CLog::Log(LOGINFO,"AM9 VPU cadence source/s={:.2f} requested={:.3f} emptyPolls={} prepMs={:.2f} syncMs={:.2f}",
++                  measured/std::max(seconds,.001),DVD_TIME_BASE/source,captureMisses,
++                  prepCount?double(prepUs)/1000.0/prepCount:0.,
++                  prepCount?double(syncUs)/1000.0/prepCount:0.);
++      }
++      captureWindow=now;
 +      measured=0;
-+      captureUs=0;
++      captureUs=prepUs=syncUs=0;
++      prepCount=captureMisses=0;
 +    }
 +    return VC_PICTURE;
 +  }
@@ -646,8 +665,9 @@ index 0000000..f96c7cb
 +    if (software) software->SetSpeed(value);
 +  }
 +  bool IsAM9Memc() const override { return true; }
-+  // Buffer two complete source intervals, including a 3+2 output cycle.
-+  unsigned GetAllowedReferences() override {return 6;}
++  // Buffer an additional output interval in hardware MVC to absorb GE2D
++  // and ADLA completion bursts without stalling the decode thread.
++  unsigned GetAllowedReferences() override {return vpu && mvc?8:6;}
 +  bool Open(CDVDStreamInfo& h,CDVDCodecOptions& options) override
 +  {
 +    level=Level(h);
@@ -744,6 +764,8 @@ index 0000000..f96c7cb
 +  void Reset() override
 +  {
 +    lead.Clear();
++    cutSampleId=0;
++    captureWindow={};
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -919,23 +941,46 @@ index 0000000..f96c7cb
 +      }
 +      Image left,right;
 +      if (!Map(a,left) || !Map(b,right)) return VC_ERROR;
-+      a.videoBuffer->SyncStart();
++      // Source frames are immutable. Reuse the cut samples and already
++      // prepared network input for A instead of synchronizing the old DMA
++      // buffer for a second CPU access on every MVC pair.
++      const auto prepStart=std::chrono::steady_clock::now();
++      const bool cached=cutSampleId==currentId && !cutSamples.empty();
++      const bool duplicate=a.am9.duplicateView && b.am9.duplicateView;
++      const bool readA=!cached || (adla && !adla->Reuses(currentId,duplicate && eyes==2?1:eyes));
++      if(readA) a.videoBuffer->SyncStart();
 +      b.videoBuffer->SyncStart();
-+      int delta=0, samples=0;
-+      for(int y=0;y<int(a.iHeight);y+=24)
-+        for(int x=0;x<int(a.iWidth);x+=24)
++      const auto begin=std::chrono::steady_clock::now();
++      if(!cached)
++      {
++        cutSamples.clear();
++        for(int y=0;y<int(a.iHeight);y+=24)
++          for(int x=0;x<int(a.iWidth);x+=24)
++            cutSamples.push_back(left.plane[0][y*left.stride[0]+x]);
++      }
++      int delta=0;
++      size_t samples=0;
++      for(int y=0;y<int(b.iHeight);y+=24)
++        for(int x=0;x<int(b.iWidth);x+=24)
 +        {
-+          delta+=std::abs(int(left.plane[0][y*left.stride[0]+x])-right.plane[0][y*right.stride[0]+x]);
-+          ++samples;
++          const auto luma=right.plane[0][y*right.stride[0]+x];
++          delta+=std::abs(int(cutSamples[samples])-luma);
++          cutSamples[samples++]=luma;
 +        }
-+      cut=delta>samples*52;
++      cut=delta>int(samples)*52;
 +      pair.futureId=serial.fetch_add(1);
++      cutSampleId=pair.futureId;
 +      pair.useAdla=bool(adla);
 +      if(adla && !cut)
 +        fields=adla->Submit(left,right,a.iWidth,a.iHeight,eyes,next,interval,a.pts,b.pts,currentId,pair.futureId,
-+                            a.am9.duplicateView && b.am9.duplicateView);
++                            duplicate);
++      const auto done=std::chrono::steady_clock::now();
 +      b.videoBuffer->SyncEnd();
-+      a.videoBuffer->SyncEnd();
++      if(readA) a.videoBuffer->SyncEnd();
++      const auto prepEnd=std::chrono::steady_clock::now();
++      prepUs+=std::chrono::duration_cast<std::chrono::microseconds>(prepEnd-prepStart).count();
++      syncUs+=std::chrono::duration_cast<std::chrono::microseconds>((begin-prepStart)+(prepEnd-done)).count();
++      ++prepCount;
 +      b.videoBuffer->Acquire();
 +      pair.future=std::shared_ptr<CVideoBuffer>(b.videoBuffer,[](CVideoBuffer* p){p->Release();});
 +      pair.currentId=currentId;
@@ -1992,10 +2037,10 @@ index 0000000..2dfef4e
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
 new file mode 100644
-index 0000000..9aa2a43
+index 0000000..e68b298
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GL.h
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,157 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <GLES3/gl3.h>
@@ -2123,7 +2168,10 @@ index 0000000..9aa2a43
 +    glBindTexture(GL_TEXTURE_2D,t.id);
 +    glUniform1i(Loc(name),i);
 +  }
-+  bool Draw(const Tex& dst,int x=0,int width=0,GLuint second=0) const
++  // Keep the attachments bound across both eyes. On tile-based Mali
++  // changing an attachment between eye draws can force a framebuffer resolve.
++  template<class Render>
++  bool DrawBound(const Tex& dst,GLuint second,Render render) const
 +  {
 +    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dst.id,0);
 +    const GLenum targets[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
@@ -2133,11 +2181,7 @@ index 0000000..9aa2a43
 +      glDrawBuffers(2,targets);
 +    }
 +    const bool ready=glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
-+    if(ready)
-+    {
-+      glViewport(x,0,width?width:dst.w,dst.h);
-+      glDrawArrays(GL_TRIANGLES,0,3);
-+    }
++    if(ready) render();
 +    if(second)
 +    {
 +      glDrawBuffers(1,targets);
@@ -2145,14 +2189,21 @@ index 0000000..9aa2a43
 +    }
 +    return ready;
 +  }
++  bool Draw(const Tex& dst,int x=0,int width=0,GLuint second=0) const
++  {
++    return DrawBound(dst,second,[&]{
++      glViewport(x,0,width?width:dst.w,dst.h);
++      glDrawArrays(GL_TRIANGLES,0,3);
++    });
++  }
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..2a32740
+index 0000000..dda35fb
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,985 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -2255,6 +2306,22 @@ index 0000000..2a32740
 +  Tex coarse[2];
 +  const FlowHalf* adlaData{};
 +  bool lean{},projectionOnly{},temporal{},stereoRefine{};
++  // Only the synthesized stereo picture is reduced under sustained load.
++  // Source frames, flow resolution and HDMI timing stay unchanged.
++  int warpScale{};
++  int slowWindows{};
++  int WarpExtent(int n,int alignment) const
++  {
++    const int numerator=warpScale==0?4:warpScale==1?3:2;
++    return std::max(alignment,(n*numerator/4)/alignment*alignment);
++  }
++  bool ReduceStereoWarp()
++  {
++    if(!adaptive || views!=2 || warpScale>=2)return false;
++    ++warpScale;
++    cachedPhase=-1.f;
++    return true;
++  }
 +  uint64_t historyEnd[2]{};
 +  unsigned historyPairs{};
 +  int adlaWidth{128};
@@ -2367,7 +2434,7 @@ index 0000000..2a32740
 +      for(auto& set:src)set[p].Init(w/s,h/s,GL_R8);
 +      for(auto& output:targets)
 +      {
-+        output[p].Init(w/s,h/s,GL_R8);
++        output[p].Init(WarpExtent(w,2*eyes)/s,WarpExtent(h,2)/s,GL_R8);
 +        // Kodi's planar shader samples Y.r, U.g and V.a.
 +        if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
 +      }
@@ -2574,7 +2641,7 @@ index 0000000..2a32740
 +    if(!warp.Init(R"(
 +uniform int enhanced;
 +uniform sampler2D a,b,flow;
-+uniform vec2 size;
++uniform vec2 size,outputSize;
 +uniform float phase;
 +uniform int eyes,neural,chroma;
 +uniform vec2 fit;
@@ -2583,7 +2650,7 @@ index 0000000..2a32740
 +layout(location=1) out vec4 other;
 +void main(){
 + vec2 dim=vec2(textureSize(a,0));
-+ vec2 uv=gl_FragCoord.xy/dim;
++ vec2 uv=gl_FragCoord.xy/outputSize;
 + float count=float(eyes),eye=floor(uv.x*count);
 + vec2 base=vec2(eye/count,0.),end=base+vec2(1./count,1.);
 + vec2 guard=.5/vec2(textureSize(flow,0)),da,db;
@@ -3074,6 +3141,18 @@ index 0000000..2a32740
 +    if(phase<=.025f)return original();
 +    writeIndex^=1;
 +    auto& output=targets[writeIndex];
++    // Allocate on demand, after the last eye has sampled the old target.
++    for(int p=0;p<3;++p)
++    {
++      const int s=p?2:1;
++      const int ow=WarpExtent(w,2*eyes)/s,oh=WarpExtent(h,2)/s;
++      if(output[p].w!=ow || output[p].h!=oh)
++      {
++        glActiveTexture(GL_TEXTURE0);
++        output[p].Init(ow,oh,GL_R8);
++        if(p)glTexParameteri(GL_TEXTURE_2D,p==1?GL_TEXTURE_SWIZZLE_G:GL_TEXTURE_SWIZZLE_A,GL_RED);
++      }
++    }
 +    Timings::Scope reconstruction(times,2);
 +    stage="YUV reconstruction";
 +    warp.Use();
@@ -3090,12 +3169,17 @@ index 0000000..2a32740
 +    {
 +      glUniform1i(warp.Loc("chroma"),p);
 +      warp.Bind("a",0,src[i][p]);warp.Bind("b",1,src[j][p]);
-+      for(int eye=0;eye<((rifeReady || useExternal)?eyes:1);++eye)
-+      {
-+        warp.Bind("flow",2,useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
-+        int extent=output[p].w/((rifeReady || useExternal)?eyes:1);
-+        if(!warp.Draw(output[p],eye*extent,extent,p ? output[2].id : 0))return false;
-+      }
++      glUniform2f(warp.Loc("outputSize"),output[p].w,output[p].h);
++      const int passes=(rifeReady || useExternal)?eyes:1;
++      const int extent=output[p].w/passes;
++      if(!warp.DrawBound(output[p],p?output[2].id:0,[&]{
++        for(int eye=0;eye<passes;++eye)
++        {
++          warp.Bind("flow",2,useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
++          glViewport(eye*extent,0,extent,output[p].h);
++          glDrawArrays(GL_TRIANGLES,0,3);
++        }
++      }))return false;
 +      if(!Check(stage))return false;
 +      ids[p]=output[p].id;
 +    }
@@ -3566,7 +3650,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..4d5f71e 100644
+index 92b060b..bfde47b 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3615,7 +3699,7 @@ index 92b060b..4d5f71e 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,232 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,247 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -3640,6 +3724,8 @@ index 92b060b..4d5f71e 100644
 +    {
 +      m_am9->Clear();
 +      m_am9->adaptive=true;
++      m_am9->warpScale=0;
++      m_am9->slowWindows=0;
 +      m_am9->lean=true;
 +      m_am9->projectionOnly=true;
 +      m_am9->stereoRefine=meta.views==2 && m_am9->lean &&
@@ -3788,6 +3874,19 @@ index 92b060b..4d5f71e 100644
 +              }
 +              g.used=g.missed=0;
 +            }
++            // Keep the source/NPU quality unchanged. Reduce only the stereo
++            // warp raster when sustained skips prove the output is overloaded.
++            if(meta.views==2 && seconds>=5.0 && display>=meta.targetFps*.97 &&
++               g.total/seconds<.90*meta.targetFps && produced>g.total*1.10)
++            {
++              if(++g.slowWindows>=2 && g.ReduceStereoWarp())
++              {
++                g.slowWindows=0;
++                CLog::Log(LOGWARNING,"AM9 GLES stereo warp {}x{} source={}x{}",
++                          g.WarpExtent(g.width,2*g.views),g.WarpExtent(g.height,2),g.width,g.height);
++              }
++            }
++            else g.slowWindows=0;
 +            const int nextLevel=AM9::GPU::NextLevel(quality,meta.targetFps,display,seconds,produced,g.total);
 +            const bool overload=nextLevel<quality && g.adaptive;
 +            if (overload && !(quality==4 && nextLevel==1) && g.Reduce())
@@ -3849,7 +3948,7 @@ index 92b060b..4d5f71e 100644
    {
      return false;
    }
-@@ -1201,7 +1437,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1452,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -3859,7 +3958,7 @@ index 92b060b..4d5f71e 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1562,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1577,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 

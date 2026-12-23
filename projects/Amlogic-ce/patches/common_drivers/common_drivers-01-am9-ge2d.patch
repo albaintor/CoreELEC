@@ -1,9 +1,9 @@
 diff --git a/drivers/media/video_processor/video_dev/am9_capture.h b/drivers/media/video_processor/video_dev/am9_capture.h
 new file mode 100644
-index 0000000..f9f16a6
+index 0000000..9a8b9fc
 --- /dev/null
 +++ b/drivers/media/video_processor/video_dev/am9_capture.h
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,403 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by amlvideo.c. Capture before the provider can recycle vf.
 + * No userspace physical addresses, no mapping of decoder memory.
@@ -28,6 +28,10 @@ index 0000000..f9f16a6
 +#define AM9_EXPORT _IOWR('A', 0xe4, struct am9_request)
 +#define AM9_BYTES (3840 * 1088 * 3 / 2)
 +
++/* Diagnostic rollback without rebuilding the kernel. */
++static bool am9_planar_capture = true;
++module_param_named(am9_planar_capture, am9_planar_capture, bool, 0644);
++
 +struct am9_slot {
 +	struct dma_buf *buf;
 +	struct dma_buf_map map;
@@ -45,7 +49,7 @@ index 0000000..f9f16a6
 +	u8 *cpu;
 +	u32 index, width, height, views;
 +	int status;
-+	bool swap;
++	bool swap, planar_failed;
 +};
 +
 +static void am9_free(struct am9_capture *a)
@@ -120,12 +124,12 @@ index 0000000..f9f16a6
 +	return -ENOMEM;
 +}
 +
-+static int am9_blit(struct am9_capture *a, struct vframe_s *vf, int eye)
++static int am9_blit_mode(struct am9_capture *a, struct vframe_s *vf, int eye, bool direct)
 +{
 +	static const u32 out[] = { GE2D_FORMAT_S8_Y, GE2D_FORMAT_S8_CB, GE2D_FORMAT_S8_CR };
 +	struct canvas_config_s *src = eye ? vf->canvas1_config : vf->canvas0_config;
 +	struct config_para_ex_s *c = &a->cfg;
-+	struct canvas_s plane;
++	struct canvas_s plane, input[3];
 +	u32 idx = eye ? vf->canvas1Addr : vf->canvas0Addr;
 +	u32 fmt = GE2D_FORMAT_M24_YUV420;
 +	u32 w = a->width, h = a->height, planes = 3;
@@ -135,6 +139,7 @@ index 0000000..f9f16a6
 +	if (vf->type & (VIDTYPE_VIU_NV12 | VIDTYPE_VIU_NV21)) {
 +		planes = 2;
 +		fmt = vf->type & VIDTYPE_VIU_NV12 ? GE2D_FORMAT_M24_NV12 : GE2D_FORMAT_M24_NV21;
++		direct = false;
 +	}
 +	memset(c, 0, sizeof(*c));
 +	if (idx == U32_MAX) {
@@ -156,6 +161,7 @@ index 0000000..f9f16a6
 +		if (!plane.addr || plane.width < (i && planes == 3 ? w / 2 : w) ||
 +		    plane.height < (i ? h / 2 : h))
 +			return -ERANGE;
++		input[i] = plane;
 +		c->src_planes[i].addr = plane.addr;
 +		c->src_planes[i].w = plane.width;
 +		c->src_planes[i].h = plane.height;
@@ -175,21 +181,53 @@ index 0000000..f9f16a6
 +		u32 height = i ? h / 2 : h;
 +		u32 stride = ALIGN(w * a->views, 16) >> (i != 0);
 +
++		/* MVC uses three independent 8-bit decoder canvases. Copy each
++		 * as a single channel, retaining the hardware tile layout.
++		 * Avoid reading/scaling all YUV channels for each chroma plane. */
++		if (direct) {
++			memset(c->src_planes, 0, sizeof(c->src_planes));
++			c->src_planes[0].addr = input[i].addr;
++			c->src_planes[0].w = input[i].width;
++			c->src_planes[0].h = input[i].height;
++			c->src_para.canvas_index = (idx >> (8 * i)) & 255;
++			c->src_para.format = GE2D_FORMAT_S8_Y |
++				(input[i].endian ? GE2D_LITTLE_ENDIAN : 0);
++			c->src_para.width = width;
++			c->src_para.height = height;
++		}
 +		canvas_config(a->canvas[3], addr, stride, height,
 +			      CANVAS_ADDR_NOWRAP, CANVAS_BLKMODE_LINEAR);
 +		c->dst_planes[0].addr = addr;
 +		c->dst_planes[0].w = stride;
 +		c->dst_planes[0].h = height;
-+		c->dst_para.format = out[i] | GE2D_LITTLE_ENDIAN;
++		c->dst_para.format = (direct ? GE2D_FORMAT_S8_Y : out[i]) | GE2D_LITTLE_ENDIAN;
 +		c->dst_para.width = stride;
 +		c->dst_para.height = height;
 +		if (ge2d_context_config_ex(a->ctx, c) < 0)
 +			return -EIO;
-+		stretchblt_noalpha(a->ctx, 0, 0, w, h, (a->swap && a->views == 2 ? 1 - eye : eye) * width,
++		stretchblt_noalpha(a->ctx, 0, 0, direct ? width : w, direct ? height : h, (a->swap && a->views == 2 ? 1 - eye : eye) * width,
 +				   0, width, height);
 +		addr += stride * height;
 +	}
 +	return 0;
++}
++
++static int am9_blit(struct am9_capture *a, struct vframe_s *vf, int eye)
++{
++	int ret;
++
++	if (a->views == 2 && am9_planar_capture && !a->planar_failed &&
++	    !(vf->type & (VIDTYPE_VIU_NV12 | VIDTYPE_VIU_NV21))) {
++		ret = am9_blit_mode(a, vf, eye, true);
++		if (!ret) {
++			pr_info_once("AM9 MVC GE2D single-plane capture active\n");
++			return 0;
++		}
++		pr_warn("AM9 MVC GE2D single-plane rejected (%d), using full YUV\n", ret);
++		a->planar_failed = true;
++		/* Rewrite the entire eye with the original conversion. */
++	}
++	return am9_blit_mode(a, vf, eye, false);
 +}
 +
 +/* Only export our own cleared, non-secure GE2D destinations. The decoder

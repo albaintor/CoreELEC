@@ -19,6 +19,7 @@ make_target() {
 makeinstall_target() {
   # Only load on the tested AM9 Pro device tree, outside generic modalias matching.
   install -Dm0644 "${PKG_BUILD}/drivers/adla/kmd/adla_core.ko" "${INSTALL}/usr/lib/am9/adla_core.ko"
+  install -Dm0755 "${PKG_DIR}/scripts/load-adla" "${INSTALL}/usr/lib/am9/load-adla"
 }
 
 post_install() {

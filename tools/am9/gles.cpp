@@ -518,4 +518,45 @@ for(int profile:{1,2,3})for(int sp:{1,2,3,4,5,6})for(int mode:{0,1,2,3}){
  std::cout<<profile<<" step="<<sp*5<<" mode="<<mode<<" MAE "<<double(error)/n<<" large errors "<<ghost<<std::endl;
  gpu.Clear();
 }
+// Adapt only the synthesized stereo raster. Both eye boundaries and
+// the independent chroma planes must remain correct after resizing.
+{
+ const int w=256,h=128;
+ GPU::Frame frames[2];
+ std::vector<uint8_t> data[2][3];
+ for(int i=0;i<2;++i){
+   frames[i].serial=800+i;
+   for(int p=0;p<3;++p){
+     const int sc=p?2:1, pw=w/sc,ph=h/sc;
+     data[i][p].resize(pw*ph);
+     for(int y=0;y<ph;++y)for(int x=0;x<pw;++x)
+       data[i][p][y*pw+x]=uint8_t(36+30*p+100*(x>=pw/2));
+     frames[i].plane[p]=data[i][p].data(); frames[i].stride[p]=pw;
+   }
+ }
+ gpu.adlaData=nullptr;gpu.adaptive=true;
+ for(int k=0;k<3;++k){
+   GLuint ids[3]{};
+   assert(gpu.Render(frames[0],frames[1],w,h,2,1,.4f,argv[1],ids));
+   for(int p=0;p<3;++p){
+     const int sc=p?2:1, pw=(w*(4-k)/4)/sc,ph=(h*(4-k)/4)/sc;
+     const auto& target=gpu.targets[gpu.writeIndex][p];
+     assert(target.w==pw && target.h==ph);
+     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,ids[p],0);
+     for(int e=0;e<2;++e){
+       uint8_t sample[4]{};
+       glReadPixels((2*e+1)*pw/4,ph/2,1,1,GL_RGBA,GL_UNSIGNED_BYTE,sample);
+       assert(glGetError()==GL_NO_ERROR);
+       assert(abs(int(sample[0])-(36+30*p+100*e))<=1);
+     }
+   }
+   assert(gpu.ReduceStereoWarp()==(k<2));
+ }
+ GLuint native[3]{};
+ assert(gpu.Render(frames[0],frames[1],w,h,2,1,0.f,argv[1],native));
+ assert(gpu.src[0][0].w==w);
+ std::cout<<"stereo adaptive warp geometry and chroma OK"<<std::endl;
+ gpu.Clear();
+}
+
 }
