@@ -1,8 +1,8 @@
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index a3b7215..2a6dc31 100644
+index a3b7215..38735b5 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26264,3 +26264,111 @@ msgstr ""
+@@ -26264,3 +26264,103 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -95,14 +95,6 @@ index a3b7215..2a6dc31 100644
 +msgid "Top/Bottom (TAB)"
 +msgstr ""
 +
-+msgctxt "#39874"
-+msgid "AM9 MEMC 3D - Stereoscopic Kodi menus"
-+msgstr ""
-+
-+msgctxt "#39875"
-+msgid "Report the packed output to Kodi for stereoscopic menus and HDMI switching. Use automatic display mode and preferred stereoscopic playback. Disable if the display cannot accept 3D signalling at 4K. Reopen the video after changes."
-+msgstr ""
-+
 +msgctxt "#39876"
 +msgid "AM9 MEMC 3D - Automatic HDMI switching"
 +msgstr ""
@@ -115,10 +107,10 @@ index a3b7215..2a6dc31 100644
 +msgid "Ultimate HD - 256 x 128 Midpoint (ADLA) / 128 x 64 (GLES)"
 +msgstr ""
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 62710ba..9418fe7 100755
+index 62710ba..cd6def7 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -47,6 +47,80 @@
+@@ -47,6 +47,75 @@
          </setting>
        </group>
        <group id="2" label="19177">
@@ -165,11 +157,6 @@ index 62710ba..9418fe7 100755
 +        <setting id="videoplayer.am9hdmi3d" type="boolean" label="39876" help="39877">
 +          <level>1</level>
 +          <default>true</default>
-+          <control type="toggle" />
-+        </setting>
-+        <setting id="videoplayer.am9stereogui" type="boolean" label="39874" help="39875">
-+          <level>1</level>
-+          <default>false</default>
 +          <control type="toggle" />
 +        </setting>
 +        <setting id="videoplayer.am9adaptive" type="boolean" label="39858" help="39859">
@@ -404,10 +391,10 @@ index 0000000..12cc225
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..b962d2f
+index 0000000..e744d58
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,597 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9MVC.h"
@@ -433,7 +420,7 @@ index 0000000..b962d2f
 +  std::unique_ptr<CDVDVideoCodecAmlogic> vpu;
 +  CDVDStreamInfo original;
 +  CDVDCodecOptions originalOptions;
-+  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, stereoGui{}, hdmi3D{};
++  bool tab{}, bottomFirst{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  bool mvc{}, retrySoftware{}, softwareFailed{}, submitted{};
 +  int inputWidth{}, inputHeight{}, frames{}, measured{}, control{}, speed{1000};
 +  int64_t captureUs{};
@@ -703,7 +690,6 @@ index 0000000..b962d2f
 +    const auto settings=CServiceBroker::GetSettingsComponent()->GetSettings();
 +    const int layout=settings->GetInt("videoplayer.am9layout");
 +    hdmi3D=eyes==2 && settings->GetBool("videoplayer.am9hdmi3d");
-+    stereoGui=eyes==2 && settings->GetBool("videoplayer.am9stereogui");
 +    topBottom=eyes==2 && (layout==2 || (layout==0 && tab));
 +    if (eyes==2)
 +      CLog::Log(LOGINFO,"AM9 MEMC 3D source={} packing={} output={}",h.stereo_mode,
@@ -892,7 +878,6 @@ index 0000000..b962d2f
 +      if (eyes==2)
 +      {
 +        b.am9.hdmi3D=hdmi3D;
-+        b.am9.stereoGui=stereoGui;
 +        b.am9.topBottom=topBottom;
 +        b.am9.swapEyes=swapEyes;
 +        b.am9.views=2;
@@ -946,7 +931,6 @@ index 0000000..b962d2f
 +      pair.currentId=currentId;
 +      pair.views=eyes;
 +      pair.hdmi3D=hdmi3D;
-+      pair.stereoGui=stereoGui;
 +      pair.topBottom=topBottom;
 +      pair.swapEyes=swapEyes;
 +      pair.quality=level;
@@ -1611,7 +1595,7 @@ index 4cd55fe..91a3bf3 100644
      videoBuffer->Release();
    videoBuffer = nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 8e15f89..4d18a8c 100644
+index 8e15f89..5741cea 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -42,8 +42,22 @@ struct DoviRpu
@@ -1623,7 +1607,7 @@ index 8e15f89..4d18a8c 100644
 +{
 +  std::shared_ptr<CVideoBuffer> future;
 +  std::shared_ptr<AM9::AdlaFlow> adla;
-+  bool useAdla{}, topBottom{}, swapEyes{}, stereoGui{}, hdmi3D{};
++  bool useAdla{}, topBottom{}, swapEyes{}, hdmi3D{};
 +  uint64_t currentId{}, futureId{}, streamId{}, outputId{};
 +  double targetFps{};
 +  bool cut{};
@@ -1718,7 +1702,7 @@ index 322c2a5..fb307e9 100644
    }
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
-index 1d4f89f..f87c3d2 100644
+index 1d4f89f..cacf8c5 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 @@ -9,6 +9,7 @@
@@ -1758,7 +1742,7 @@ index 1d4f89f..f87c3d2 100644
 
 -  if (m_processInfo.GetVideoStereoMode() != pPicture->stereoMode)
 +  // Report the output layout to the GUI without requesting a frame-packed timing.
-+  const bool packedGui=pPicture->am9.stereoGui && pPicture->am9.views==2;
++  const bool packedGui=pPicture->am9.views==2;
 +  const std::string guiMode=packedGui ? (pPicture->am9.topBottom?"top_bottom":"left_right")
 +                                      : pPicture->stereoMode;
 +  if (m_processInfo.GetVideoStereoMode() != guiMode)
@@ -3429,7 +3413,7 @@ index 0000000..b0e37b4
 +};
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..8064d8a 100644
+index 92b060b..f223875 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -3702,7 +3686,7 @@ index 92b060b..8064d8a 100644
      UpdateVideoFilter();
 -    switch(m_renderQuality)
 +    // Arrange eyes directly at display resolution, avoiding a half-height FBO.
-+    switch((meta.stereoGui || meta.topBottom || meta.swapEyes) ? RQ_SINGLEPASS : m_renderQuality)
++    switch(meta.views==2 ? RQ_SINGLEPASS : m_renderQuality)
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
@@ -3712,7 +3696,7 @@ index 92b060b..8064d8a 100644
 
 -  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
 +  const auto view=CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
-+  if (buf.am9.stereoGui && buf.am9.views==2 && view!=RenderStereoView::OFF)
++  if (buf.am9.views==2 && view!=RenderStereoView::OFF)
 +  {
 +    // Kodi has already set the output viewport for this eye. The texture is always SBS.
 +    const bool right=(view==RenderStereoView::RIGHT)!=buf.am9.swapEyes;
