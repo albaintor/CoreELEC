@@ -479,6 +479,7 @@ int main(int argc,char** argv)
     {
       AM9::MVC mvc;
       assert(mvc.Open(cfg.data(),cfg.size(),false));
+      AM9::MVCUnits scan[2];
       size_t compared=0,dropped=0;
       auto read=[&] {
         for(;!mvc.ready.empty();mvc.Pop())
@@ -496,8 +497,8 @@ int main(int argc,char** argv)
       };
       for(size_t i=0;i<units[1].size();++i)
       {
-        const bool free=AM9::MVC::Disposable(units[1][i].data(),units[1][i].size(),4);
-        assert(free==AM9::MVC::Disposable(units[0][i].data(),units[0][i].size(),0));
+        const bool free=scan[1].Disposable(units[1][i].data(),units[1][i].size(),4);
+        assert(free==scan[0].Disposable(units[0][i].data(),units[0][i].size(),0));
         if(free && skipping){++dropped;continue;}
         assert(mvc.Feed(units[1][i].data(),units[1][i].size(),int64_t(i)));
         read();
@@ -512,13 +513,38 @@ int main(int argc,char** argv)
       }
       else assert(full.size()==units[1].size());
     }
+    // The parameter sets repeated in front of every picture, as on Blu-ray,
+    // do not prevent it. Their first copy and any new content do.
+    AM9::MVCUnits repeated;
+    Bytes sets;
+    for(int k=0;k<4;++k)pack(sets,nal[k],4);
+    size_t free=0;
+    for(size_t i=0;i<units[1].size();++i)
+    {
+      Bytes unit=sets;
+      unit.insert(unit.end(),units[1][i].begin(),units[1][i].end());
+      free+=repeated.Disposable(unit.data(),unit.size(),4);
+    }
+    assert(free==125);
+    std::cout<<"MVC units "<<repeated.Summary()<<std::endl;
     // One view alone, a truncated size and a reference must all be kept.
     const uint8_t lone[]={0,0,0,2,1,9}, cut[]={0,0,0,9,1,9};
     const uint8_t both[]={0,0,0,2,1,9,0,0,0,2,20,9}, ref[]={0,0,0,2,1,9,0,0,0,2,0x34,9};
-    const uint8_t state[]={0,0,0,2,8,9,0,0,0,2,1,9,0,0,0,2,20,9};
-    assert(AM9::MVC::Disposable(both,sizeof both,4));
-    assert(!AM9::MVC::Disposable(lone,sizeof lone,4) && !AM9::MVC::Disposable(cut,sizeof cut,4));
-    assert(!AM9::MVC::Disposable(ref,sizeof ref,4) && !AM9::MVC::Disposable(state,sizeof state,4));
-    assert(!AM9::MVC::Disposable(nullptr,0,4) && !AM9::MVC::Disposable(both,sizeof both,0));
+    const uint8_t base[]={0,0,0,2,0x21,9,0,0,0,2,20,9}, idr[]={0,0,0,2,5,9,0,0,0,2,20,9};
+    AM9::MVCUnits unit;
+    assert(unit.Disposable(both,sizeof both,4));
+    assert(!unit.Disposable(lone,sizeof lone,4) && !unit.Disposable(cut,sizeof cut,4));
+    assert(!unit.Disposable(ref,sizeof ref,4) && !unit.Disposable(base,sizeof base,4));
+    assert(!unit.Disposable(idr,sizeof idr,4));
+    assert(!unit.Disposable(nullptr,0,4) && !unit.Disposable(both,sizeof both,0));
+    // Two picture parameter sets alternate without hiding a change of either.
+    const auto pps=[&](uint8_t id,uint8_t value){
+      const uint8_t p[]={0,0,0,3,0x68,id,value,0,0,0,2,1,9,0,0,0,2,20,9};
+      return unit.Disposable(p,sizeof p,4);
+    };
+    assert(!pps(0x80,1) && !pps(0x40,1) && pps(0x80,1) && pps(0x40,1));
+    assert(!pps(0x80,2) && pps(0x80,2) && pps(0x40,1));
+    unit.Reset();
+    assert(!pps(0x40,1));
   }
 }

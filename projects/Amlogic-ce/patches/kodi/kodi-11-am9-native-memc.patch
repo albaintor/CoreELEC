@@ -514,10 +514,10 @@ index 0000000..03470db
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..f9a23bb
+index 0000000..d82397f
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,805 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -561,7 +561,9 @@ index 0000000..f9a23bb
 +  unsigned disposable{}, skipped{};
 +  int nalLength{};
 +  MVCSkip skip;
-+  double lastDisposable{DVD_NOPTS_VALUE};
++  MVCUnits units;
++  double unitPts{DVD_NOPTS_VALUE}, unitDts{DVD_NOPTS_VALUE};
++  bool unitFree{};
 +  std::chrono::steady_clock::time_point captureWindow{};
 +  uint64_t cutSampleId{};
 +  std::vector<uint8_t> cutSamples;
@@ -798,6 +800,7 @@ index 0000000..f9a23bb
 +                    captureMisses-captureStarved,captureStarved,skipped,disposable,
 +                    (measured+skipped)/std::max(seconds,.001),
 +                    line("/sys/class/vdec/clock_level"),line("/sys/class/aml_ddr/bandwidth"));
++          CLog::Log(LOGINFO,"AM9 VPU MVC units {}",units.Summary());
 +        }
 +      }
 +      captureWindow=now;
@@ -853,12 +856,19 @@ index 0000000..f9a23bb
 +  bool Skip(const DemuxPacket& packet)
 +  {
 +    double shown=0.0;
-+    if (!mvc || !lead.Started() || !a.videoBuffer || drain || speed!=DVD_PLAYSPEED_NORMAL ||
++    if (!mvc) return false;
++    // A full decoder refuses the packet, which comes back unchanged.
++    if (packet.pts==DVD_NOPTS_VALUE || packet.pts!=unitPts || packet.dts!=unitDts)
++    {
++      unitFree=units.Disposable(packet.pData,packet.iSize,nalLength);
++      unitPts=packet.pts;
++      unitDts=packet.dts;
++      disposable+=unitFree;
++    }
++    if (!unitFree || !lead.Started() || !a.videoBuffer || drain || speed!=DVD_PLAYSPEED_NORMAL ||
 +        packet.pts==DVD_NOPTS_VALUE || !mvcPresented.Read(streamId,shown) ||
-+        !MVC::Disposable(packet.pData,packet.iSize,nalLength))
++        !skip.Take(packet.pts,a.pts-shown,source))
 +      return false;
-+    if (packet.pts!=lastDisposable) {lastDisposable=packet.pts;++disposable;}
-+    if (!skip.Take(packet.pts,a.pts-shown,source)) return false;
 +    ++skipped;
 +    return true;
 +  }
@@ -993,6 +1003,8 @@ index 0000000..f9a23bb
 +    prepCount=captureMisses=captureStarved=0;
 +    skipped=disposable=0;
 +    skip.Clear();
++    units.Reset();
++    unitPts=unitDts=DVD_NOPTS_VALUE;
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -1442,16 +1454,19 @@ index 0000000..2b9c0e4
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
 new file mode 100644
-index 0000000..4c489be
+index 0000000..686d4c5
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9MVC.h
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,273 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "edge264/edge264mvc.h"
 +#include <algorithm>
++#include <array>
 +#include <cstdint>
 +#include <deque>
++#include <map>
++#include <string>
 +#include <vector>
 +
 +namespace AM9
@@ -1633,35 +1648,86 @@ index 0000000..4c489be
 +    return true;
 +  }
 +  bool End() { return edge264mvc_send_end(decoder)==0 && Receive(); }
-+  // Neither view of this access unit is ever used as a reference. A zero
-+  // length size means Annex B, as for Open().
-+  static bool Disposable(const uint8_t* p,size_t n,int size)
++  // Split an access unit, false if it is damaged. A zero length size means
++  // Annex B, as for Open().
++  template<class Emit>
++  static bool Units(const uint8_t* p,size_t n,int size,Emit emit)
 +  {
 +    if (!p || !n) return false;
-+    bool base=false,dependent=false;
-+    const auto unit=[&](const uint8_t* nal,size_t) {
-+      const int type=nal[0]&31;
-+      if (type==1 || type==14 || type==20)
-+      {
-+        base|=type==1;
-+        dependent|=type==20;
-+        return !(nal[0]&0x60);
-+      }
-+      // SEI, delimiters and filler. Anything else changes the decoder state.
-+      return type==6 || type==9 || type==12 || type==24;
-+    };
-+    if (!size) return Annex(p,n,unit) && base && dependent;
++    if (!size) return Annex(p,n,emit);
 +    while (n)
 +    {
 +      if (n<static_cast<size_t>(size)) return false;
 +      const unsigned len=Read(p,size);
 +      n-=size;
 +      p+=size;
-+      if (!len || len>n || !unit(p,len)) return false;
++      if (!len || len>n || !emit(p,static_cast<size_t>(len))) return false;
 +      p+=len;
 +      n-=len;
 +    }
-+    return base && dependent;
++    return true;
++  }
++};
++
++// Find the access units which neither view uses as a reference. Blu-ray
++// streams repeat their parameter sets in front of any picture: an identical
++// copy does not change the decoder state, a new content always does.
++class MVCUnits
++{
++  std::map<unsigned,std::vector<uint8_t>> sets;
++  std::array<unsigned,64> seen{};
++
++  static unsigned Id(const uint8_t* p,size_t n)
++  {
++    // The identifier is the first Exp-Golomb code, after profile and level
++    // for a sequence parameter set.
++    size_t bit=(p[0]&31)==8?8:32;
++    const auto next=[&]{const bool set=bit<n*8 && (p[bit>>3]>>(7-(bit&7))&1);++bit;return set;};
++    unsigned zeros=0,value=1;
++    while (zeros<9 && !next()) ++zeros;
++    for (unsigned k=0;k<zeros;++k) value=value*2+next();
++    return value-1;
++  }
++public:
++  void Reset() { sets.clear(); seen.fill(0); }
++  // Call once for every access unit, in decoding order.
++  bool Disposable(const uint8_t* p,size_t n,int size)
++  {
++    bool base=false,dependent=false,keep=false;
++    const bool valid=MVC::Units(p,n,size,[&](const uint8_t* nal,size_t len) {
++      const unsigned type=nal[0]&31;
++      const bool reference=(nal[0]&0x60)!=0;
++      ++seen[type+32*reference];
++      if (type==1 || type==14 || type==20)
++      {
++        base|=type==1;
++        dependent|=type==20;
++        keep|=reference;
++      }
++      else if (type==7 || type==8 || type==15)
++      {
++        auto& known=sets[type*1024+Id(nal,len)];
++        if (known.size()!=len || !std::equal(known.begin(),known.end(),nal))
++        {
++          known.assign(nal,nal+len);
++          keep=true;
++        }
++      }
++      // SEI, delimiters and filler. Anything else changes the decoder state.
++      else if (type!=6 && type!=9 && type!=12 && type!=24) keep=true;
++      return true;
++    });
++    return valid && base && dependent && !keep;
++  }
++  // Units per type since the last call, r for the references.
++  std::string Summary()
++  {
++    std::string text;
++    for (unsigned k=0;k<seen.size();++k)
++      if (seen[k])
++        text+=(text.empty()?"":" ")+std::to_string(k%32)+(k>=32?"r=":"=")+std::to_string(seen[k]);
++    seen.fill(0);
++    return text;
 +  }
 +};
 +}
