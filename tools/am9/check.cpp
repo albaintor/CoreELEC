@@ -16,6 +16,33 @@ void pack(Bytes& out,const Bytes& data,int len)
 int main(int argc,char** argv)
 {
   assert(argc==2);
+  // Constant pans in both directions. The second pair spans a skipped
+  // source picture. Verify the match against independently translated RGB.
+  {
+    constexpr int w=192,h=96;
+    std::vector<float> raw(w*h*8),rgb(w*h*6);
+    for(int dx:{-6,-3,3,6})
+    {
+      for(int y=0;y<h;++y)for(int x=0;x<w;++x)
+      {
+        const int i=y*w+x;
+        raw[4*(2*w*y+x)+2]=dx+.18f;
+        for(int frame:{0,1})
+        {
+          const float u=float(x-dx*frame);
+          rgb[3*(frame*w*h+i)+1]=.5f+.2f*std::sin(.37f*u+.19f*y)+.18f*std::cos(.29f*u-.4f*y);
+        }
+      }
+      const auto pan=AM9::Pan192(raw.data(),rgb.data());
+      std::cout<<"pan dx="<<dx<<" measured="<<pan[0]<<","<<pan[1]<<" strength="<<pan[2]<<std::endl;
+      assert(pan[2]>.9f && std::abs(pan[0]-dx)<.04f && std::abs(pan[1])<.04f);
+    }
+    for(int y=0;y<h;++y)for(int x=0;x<w/2;++x)raw[4*(2*w*y+x)+2]=-6;
+    assert(AM9::Pan192(raw.data(),rgb.data())[2]==0.f);
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x)raw[4*(2*w*y+x)+2]=6;
+    std::fill(rgb.begin(),rgb.end(),.5f);
+    assert(AM9::Pan192(raw.data(),rgb.data())[2]==0.f);
+  }
   assert(!AM9::WantsDouble(0,true) && AM9::WantsDouble(1,false));
   assert(AM9::WantsDouble(2,true) && !AM9::WantsDouble(2,false));
   assert(!AM9::FilmRate(25.) && !AM9::FilmRate(29.97));

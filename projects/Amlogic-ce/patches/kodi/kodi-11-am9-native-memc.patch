@@ -144,10 +144,10 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..5c02d5a
+index 0000000..48f57df
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Motion.h"
@@ -251,7 +251,7 @@ index 0000000..5c02d5a
 +      return;
 +    }
 +    std::vector<float> raw(W*H*8);
-+    unsigned completed=0;
++    unsigned completed=0,panEyes=0;
 +    double sum=0;
 +    for(;;)
 +    {
@@ -272,6 +272,11 @@ index 0000000..5c02d5a
 +        for(int eye=0;eye<job.inputs && !err;eye++)
 +        {
 +          err=infer(ctx,job.pixels->data()+eye*W*H*6,raw.data(),field->phase);
++          if(!err && W==192 && job.eyes==2 && !exact)
++          {
++            field->pan[eye]=Pan192(raw.data(),job.pixels->data()+eye*W*H*6);
++            if(field->pan[eye][2]>0.f)++panEyes;
++          }
 +          if(!err)PackFlow(raw.data(),field->data.data()+eye*W*H*4,W);
 +        }
 +        if(err)
@@ -282,11 +287,12 @@ index 0000000..5c02d5a
 +        }
 +        if(job.inputs<job.eyes)
 +          std::copy_n(field->data.data(),W*H*4,field->data.data()+W*H*4);
++        if(job.inputs<job.eyes)field->pan[1]=field->pan[0];
 +        field->ready.store(true,std::memory_order_release);
 +        sum+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
 +        if(++completed==1 || completed%120==0)
-+          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms inputs={}",
-+                    completed,job.eyes,W,H,exact,sum/completed,job.inputs);
++          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms inputs={} panEyes={}",
++                    completed,job.eyes,W,H,exact,sum/completed,job.inputs,panEyes);
 +      }
 +      if(!healthy)break;
 +    }
@@ -1791,10 +1797,10 @@ index 0000000..686d4c5
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..ea9a687
+index 0000000..38a9102
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,388 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -2072,12 +2078,85 @@ index 0000000..ea9a687
 +    }
 +}
 +
++// Estimate translation in network pixels from one eye only. A dominant
++// RIFE vector is a starting point, not proof of a camera pan. Check it
++// against the already prepared green planes without reading decoder DMA.
++inline std::array<float,3> Pan192(const float* raw,const float* rgb)
++{
++  constexpr int w=192,h=96,n=20*10;
++  std::array<float,n> xs,ys;
++  int k=0;
++  for(int y=12;y<92;y+=8)for(int x=18;x<178;x+=8)
++  {
++    const auto* v=raw+4*(2*w*y+x);
++    xs[k]=v[2]-v[0];
++    ys[k]=v[3]-v[1];
++    if(!std::isfinite(xs[k]) || !std::isfinite(ys[k]))return {};
++    ++k;
++  }
++  auto median=[](auto a){
++    auto mid=a.begin()+n/2;
++    std::nth_element(a.begin(),mid,a.end());
++    return *mid;
++  };
++  const float mx=median(xs),my=median(ys);
++  if(mx*mx+my*my<.36f || std::abs(mx)>16.f || std::abs(my)>12.f)return {};
++  int support=0;
++  for(int i=0;i<n;++i)
++  {
++    const float dx=xs[i]-mx,dy=ys[i]-my;
++    support+=dx*dx+dy*dy<.16f;
++  }
++  if(support<130)return {};
++  float vx=mx,vy=my;
++  // Symmetric subpixel alignment. Reject blank borders, occlusions,
++  // flat scenes and fits which would require a large correction.
++  for(int pass=0;pass<3;++pass)
++  {
++    float xx=.001f,xy=0,yy=.001f,rx=0,ry=0,error=0,energy=0;
++    for(int y=12;y<88;y+=4)for(int x=20;x<172;x+=4)
++    {
++      auto sample=[&](int side,float& gx,float& gy){
++        const float u=x+side*vx*.5f,v=y+side*vy*.5f;
++        const int i=int(u),j=int(v);
++        const float a=u-i,b=v-j;
++        const auto* p=rgb+3*((side>0?w*h:0)+j*w+i)+1;
++        const float l=p[0],r=p[3],s=p[3*w],t=p[3*w+3];
++        gx+=.5f*((r-l)*(1-b)+(t-s)*b);
++        gy+=.5f*((s-l)*(1-a)+(t-r)*a);
++        return (l+(r-l)*a)*(1-b)+(s+(t-s)*a)*b;
++      };
++      float gx=0,gy=0;
++      const float first=sample(-1,gx,gy);
++      const float d=first-sample(1,gx,gy);
++      const float weight=1.f/(1.f+400.f*d*d);
++      xx+=weight*gx*gx;xy+=weight*gx*gy;yy+=weight*gy*gy;
++      rx+=weight*d*gx;ry+=weight*d*gy;
++      energy+=gx*gx+gy*gy;
++      error+=std::min(d*d,.04f);
++    }
++    if(energy<.25f || !std::isfinite(error+energy))return {};
++    if(pass==2)
++    {
++      if(error>energy*.35f || error>2.f)return {};
++      break;
++    }
++    const float det=xx*yy-xy*xy;
++    if(det<1.e-6f)return {};
++    vx+=(yy*rx-xy*ry)/det;
++    vy+=(xx*ry-xy*rx)/det;
++    if(!std::isfinite(vx+vy) || std::abs(vx-mx)>.45f || std::abs(vy-my)>.45f)return {};
++  }
++  return {vx,vy,std::min(1.f,(support-120)*.025f)};
++}
++
 +struct AdlaFlow
 +{
 +  int width{128};
 +  float phase{.5f};
 +  bool exact{};
 +  std::atomic<bool> ready{false};
++  std::array<std::array<float,3>,2> pan{};
 +  std::vector<FlowHalf> data;
 +};
 +
@@ -2843,10 +2922,10 @@ index 0000000..e68b298
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..28ca5cd
+index 0000000..9a0d8ab
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,996 @@
+@@ -0,0 +1,1012 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -2948,6 +3027,7 @@ index 0000000..28ca5cd
 +  Pass stabilize,guide;
 +  Tex coarse[2];
 +  const FlowHalf* adlaData{};
++  std::array<std::array<float,3>,2> pan{};
 +  bool lean{},projectionOnly{},temporal{},stereoRefine{};
 +  // Only the synthesized stereo picture is reduced under sustained load.
 +  // Source frames, flow resolution and HDMI timing stay unchanged.
@@ -3319,6 +3399,10 @@ index 0000000..28ca5cd
 +   da=-phase*v;db=(1.-phase)*v;
 +   float m=1.-f.z;
 +   float visibility=mix(phase,m,1.-abs(2.*phase-1.));
++   // In stereo, a confident midpoint mask should not reverse which
++   // surface is visible at phases .2 and .8. Preserve neutral masks.
++   if(enhanced==2)
++     visibility=mix(visibility,m,smoothstep(.08,.22,abs(m-.5)));
 +   blend=mix(step(.5,visibility),visibility,f.w);
 +   // Suppress a source whose projected sample is outside this eye.
 +   if(enhanced!=0){
@@ -3355,7 +3439,8 @@ index 0000000..28ca5cd
 + if(neural>=3){
 +   vec2 delta=abs(prev-next);
 +   float conflict=smoothstep(.04,.22,max(delta.x,delta.y));
-+   blend=mix(blend,smoothstep(.25,.75,blend),conflict);
++   float edge=enhanced==2?.29:.25;
++   blend=mix(blend,smoothstep(edge,1.-edge,blend),conflict);
 + }
 + if(chroma==1)other=vec4(mix(prev.y,next.y,blend));
 +
@@ -3377,6 +3462,7 @@ index 0000000..28ca5cd
 +uniform sampler2D a,b,raw,history;
 +uniform int continuous;
 +uniform vec2 grid,fit;
++uniform vec3 pan;
 +uniform float time;
 +uniform int exact;
 +uniform int eye,eyes;
@@ -3402,6 +3488,13 @@ index 0000000..28ca5cd
 + vec2 guard=.5/vec2(textureSize(raw,0));
 + vec2 loc=clamp((uv-.5)*fit+.5,guard,1.-guard);
 + vec4 f=texture(raw,loc);
++ // At motion boundaries retain local RIFE vectors. Never transfer
++ // motion between eyes or smooth across a cut or a change of speed.
++ if(pan.z>0.){
++   vec2 residual=f.xy-pan.xy;
++   float agree=1.-smoothstep(.01,.20,dot(residual,residual));
++   f.xy=mix(f.xy,pan.xy,.85*pan.z*agree);
++ }
 + vec2 seed=f.xy*dim/(fit*vec2(float(eyes),1.)*vec2(textureSize(raw,0)));
 + float mask=f.z;
 + if(exact==5){
@@ -3543,6 +3636,7 @@ index 0000000..28ca5cd
 +    stabilize.Bind("b",1,src[j][0]);
 +    stabilize.Bind("raw",2,external[eye]);
 +    stabilize.Bind("history",3,continuous?coarse[eye]:external[eye]);
++    glUniform3fv(stabilize.Loc("pan"),1,pan[eye].data());
 +    glUniform1i(stabilize.Loc("continuous"),continuous);
 +    glUniform1f(stabilize.Loc("time"),externalExact?phase:.5f);
 +    glUniform1i(stabilize.Loc("exact"),stereo?6:enhanced?5:compact?(projectionOnly?4:3):hd?2:externalExact?1:0);
@@ -3810,7 +3904,8 @@ index 0000000..28ca5cd
 +    Timings::Scope reconstruction(times,2);
 +    stage="YUV reconstruction";
 +    warp.Use();
-+    glUniform1i(warp.Loc("enhanced"),useExternal && historyEnd[0]!=0);
++    glUniform1i(warp.Loc("enhanced"),useExternal && eyes==2 && adlaWidth==192 ? 2 :
++                int(useExternal && historyEnd[0]!=0));
 +    glUniform1f(warp.Loc("phase"),phase);
 +    glUniform2f(warp.Loc("size"),w,h);
 +    glUniform1i(warp.Loc("eyes"),eyes);
@@ -4326,7 +4421,7 @@ index 2df1152..883e841 100644
    // Feature support
    virtual bool SupportsMultiPassRendering() = 0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..35042e3 100644
+index 92b060b..d121f06 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -4375,7 +4470,7 @@ index 92b060b..35042e3 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,280 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,283 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -4433,7 +4528,10 @@ index 92b060b..35042e3 100644
 +    m_am9->adlaWidth=aw;
 +    if(!endpoint && (aw==128 || aw==192 || aw==256) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
 +       meta.adla->data.size()==size_t(meta.views)*aw*aw*2)
++    {
 +      m_am9->adlaData=meta.adla->data.data();
++      m_am9->pan=meta.adla->pan;
++    }
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
 +    {
 +      AM9::GPU::Frame f;
@@ -4511,7 +4609,7 @@ index 92b060b..35042e3 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v3",meta.views,aw,g.externalExact,g.stereoRefine && aw==192 && !g.externalExact?"stereo-v1":g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v4",meta.views,aw,g.externalExact,g.stereoRefine && aw==192 && !g.externalExact?"stereo-v1":g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=drawId<g.lastId || drawId-g.lastId>30;
@@ -4657,7 +4755,7 @@ index 92b060b..35042e3 100644
    {
      return false;
    }
-@@ -1201,7 +1485,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1488,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -4667,7 +4765,7 @@ index 92b060b..35042e3 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1610,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1613,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 
