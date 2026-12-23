@@ -178,81 +178,95 @@ int main(int argc,char** argv)
                  <<" expired="<<expired<<" intermediate="<<intermediate<<std::endl;
       }
     }
-    // The decoder rates of two field logs, in pairs per second and windows
-    // of ten seconds. Every other access unit is a non-reference picture and
-    // the compressed buffer holds a second of film ahead of the decoder.
-    for(const bool skipping:{false,true})
-      for(const double backlog:{0.,12.})
+    // Decoding times measured on the box: one light pair, then two heavy
+    // ones, the last of which is not a reference. The scene changes the load
+    // every ten seconds. The compressed buffer holds 30 or 96 pictures.
+    for(const int queued:{30,96})
+      for(const bool skipping:{false,true})
       {
-        const double rates[]={22.38,22.81,23.58,22.20,23.54,24.11,24.38,24.77};
+        const double scene[]={1.,1.03,.97,1.06,.9,.9,1.04,1.};
         AM9::MVCSkip skip;
         AM9::MVCClock replay;
         std::vector<int> fed;
+        std::vector<std::pair<int,int>> pairs;
         size_t decoded=0;
         int packet=0,newest=-1,skips=0,longest=1;
-        double ready=0.;
-        std::vector<std::pair<int,int>> pairs;
-        unsigned ticks=0,smooth=0,late=0;
-        const double begin=6.e6/22.38-backlog*source;
+        double ready=2.e5,last=0.,begin=-1.;
+        bool awaited=false,before=false;
+        unsigned ticks=0,late=0;
         for(double t=0;t<80.e6;t+=1000.)
         {
+          const bool visible=begin>=0.;
           const double shown=t-begin;
-          const bool started=t>6.e6/22.38;
-          while(fed.size()<decoded+24)
+          for(int burst=0;fed.size()<decoded+queued && burst<3;++burst)
           {
-            if(skipping && started && packet%2 && newest>=0 &&
-               skip.Take(packet*source,newest*source-shown,source)){++skips;++packet;continue;}
+            if(skipping && packet%3==2 &&
+               skip.Take(packet*source,std::max(0,newest)*source,
+                         visible?newest*source-shown:5.*source,source)){++skips;++packet;continue;}
             fed.push_back(packet++);
           }
-          // Backpressure: the renderer accepts six pairs ahead of the clock.
-          if(t>=ready && (!started || newest*source<shown+6.*source))
+          // Backpressure: the renderer accepts five pairs ahead of the clock.
+          if(decoded<fed.size() && (!visible || newest*source<shown+5.*source))
           {
-            const int next=fed[decoded++];
-            const bool spans=skip.Crossed(newest*source,next*source);
-            if(newest>=0)
+            if(t<ready)awaited=true;
+            else
             {
-              assert(next-newest==1 || (spans && next-newest==2));
-              longest=std::max(longest,next-newest);
-              pairs.emplace_back(newest,next);
+              const int next=fed[decoded++];
+              const bool spans=skip.Crossed(newest*source,next*source);
+              if(newest>=0)
+              {
+                assert(next-newest==1 || (spans && next-newest==2));
+                longest=std::max(longest,next-newest);
+                pairs.emplace_back(newest,next);
+                skip.Decoded(t-last,awaited && before,source);
+              }
+              before=awaited;
+              awaited=false;
+              last=t;
+              newest=next;
+              if(!visible && newest>=6)begin=t;
+              // The decoder stops once eight pairs wait for the renderer.
+              ready=std::max(t-8*45000.,ready)+(next%3?52000.:28000.)*scene[int(t/10.e6)];
             }
-            newest=next;
-            ready=t+1.e6/rates[std::min<int>(7,int(t/10.e6))];
           }
-          if(started && std::floor(shown/period)!=std::floor((shown-1000.)/period))
+          if(visible && std::floor(shown/period)!=std::floor((shown-1000.)/period))
           {
             const double at=replay.Sample(shown,0.,fps,1,false,false);
-            int k=-1;
-            for(int i=int(pairs.size())-1;i>=0 && k<0;--i)
-              if(AM9::MVCPairDue(pairs[i].first*source,at))k=i;
+            int k=int(pairs.size())-1;
+            while(k>=0 && !AM9::MVCPairDue(pairs[k].first*source,at))--k;
             if(k<0)continue;
             ++ticks;
-            if(at>pairs[k].second*source+1000.)++late;
-            else ++smooth;
+            late+=at>pairs[k].second*source+1000.;
           }
         }
-        const double share=double(smooth)/ticks;
-        std::cout<<"MVC slow decoder backlog="<<backlog<<" skipping="<<skipping<<" on time="
-                 <<100.*share<<"% skipped="<<skips<<" of "<<packet<<" longest interval="<<longest<<std::endl;
-        assert(ticks>4500);
-        if(!skipping)assert(share<.35 && !skips);
-        else assert(share>(backlog>0.?.93:.995) && skips<packet/12 && longest==2);
+        std::cout<<"MVC slow decoder queued="<<queued<<" skipping="<<skipping<<" held="
+                 <<300.*late/ticks<<"/300 skipped="<<skips<<" of "<<packet<<std::endl;
+        assert(ticks>4700);
+        if(!skipping)assert(late>ticks*.9 && !skips);
+        else assert(late<ticks*(queued>30?.2:.005) && skips<packet/20 && longest==2);
       }
     {
-      // No reserve is spent when the decoder keeps up, a refused packet is
-      // offered again without counting twice, and neighbours are never lost.
+      // Never two neighbours, never the first pictures, nothing without need.
       AM9::MVCSkip skip;
-      assert(!skip.Take(source,6.*source,source));
-      assert(skip.Take(source*3,0.,source));
-      for(int i=0;i<50;++i)assert(!skip.Take(source*4,0.,source));
-      assert(!skip.Take(source*5,0.,source));
-      assert(!skip.Take(source*6,0.,source));
-      assert(skip.Take(source*7,0.,source));
-      assert(!skip.Crossed(0.,source*2) && skip.Crossed(source*2,source*4));
-      assert(!skip.Crossed(source*4,source*6) && skip.Crossed(source*6,source*8));
-      assert(!skip.Crossed(source*6,source*8));
-      // Already late: every other access unit, never two neighbours.
-      assert(!skip.Take(source*8,-1.e6,source) && skip.Take(source*9,-1.e6,source));
-      assert(!skip.Take(source*10,-1.e6,source) && skip.Take(source*11,-1.e6,source));
+      assert(!skip.Take(0.,0.,0.,source) && !skip.Take(source*7,0.,0.,source));
+      assert(!skip.Take(source*9,source*8,6.*source,source));
+      assert(skip.Take(source*9,source*8,0.,source));
+      assert(!skip.Take(source*10,source*8,-1.e6,source));
+      assert(skip.Take(source*11,source*8,-1.e6,source));
+      // Close to the reserve the next one waits for four periods.
+      assert(!skip.Take(source*14,source*13,source*1.5,source));
+      assert(skip.Take(source*15,source*14,source*.5,source));
+      assert(!skip.Crossed(0.,source*9) && skip.Crossed(source*8,source*10));
+      assert(!skip.Crossed(source*8,source*10) && skip.Crossed(source*10,source*12));
+      // The packets ahead of this one lose time: a full lead is not enough.
+      for(int k=0;k<300;++k)skip.Decoded(source*1.1,true,source);
+      assert(std::abs(skip.Pace()-source*1.1)<100.);
+      assert(!skip.Take(source*40,source*39,source*4.9,source));
+      assert(skip.Take(source*70,source*39,source*4.9,source));
+      skip.Clear();
+      assert(std::abs(skip.Pace()-source*1.1)<100. && !skip.Crossed(0.,source*100));
+      for(int k=0;k<300;++k)skip.Decoded(source*2.,false,source);
+      assert(skip.Pace()<source);
       AM9::MVCPresented shown;
       double at=0.;
       assert(!shown.Read(3,at));

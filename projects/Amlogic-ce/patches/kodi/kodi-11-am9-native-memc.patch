@@ -514,10 +514,10 @@ index 0000000..03470db
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..d82397f
+index 0000000..01365ca
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,844 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -563,7 +563,9 @@ index 0000000..d82397f
 +  MVCSkip skip;
 +  MVCUnits units;
 +  double unitPts{DVD_NOPTS_VALUE}, unitDts{DVD_NOPTS_VALUE};
-+  bool unitFree{};
++  double firstPts{DVD_NOPTS_VALUE}, fedPts{DVD_NOPTS_VALUE};
++  bool unitFree{}, awaited{}, wasAwaited{};
++  std::chrono::steady_clock::time_point lastReady{};
 +  std::chrono::steady_clock::time_point captureWindow{};
 +  uint64_t cutSampleId{};
 +  std::vector<uint8_t> cutSamples;
@@ -716,8 +718,19 @@ index 0000000..d82397f
 +      // VC_BUFFER asks for more data. Any other miss waits for the decoder
 +      // while its compressed buffer is full.
 +      ++captureMisses;
-+      if (ret==VC_BUFFER) ++captureStarved;
-+      return ret;
++      awaited=true;
++      if (ret!=VC_BUFFER) return ret;
++      ++captureStarved;
++      return Queued(start) ? VC_NONE : VC_BUFFER;
++    }
++    if (mvc)
++    {
++      if (a.videoBuffer)
++        skip.Decoded(std::chrono::duration<double,std::micro>(start-lastReady).count(),
++                     awaited && wasAwaited,source);
++      lastReady=start;
++      wasAwaited=awaited;
++      awaited=false;
 +    }
 +    if (!raw.videoBuffer) return Fallback(-ENODATA);
 +    auto* aml=static_cast<CAMLVideoBuffer*>(raw.videoBuffer);
@@ -796,9 +809,10 @@ index 0000000..d82397f
 +            auto value=CSysfsPath(path).Get<std::string>().value_or("unavailable");
 +            return value.substr(0,value.find('\n'));
 +          };
-+          CLog::Log(LOGINFO,"AM9 VPU MVC decoder waiting={} starved={} skipped={}/{} media/s={:.2f} clock={} ddr={}",
++          CLog::Log(LOGINFO,"AM9 VPU MVC decoder waiting={} starved={} skipped={}/{} media/s={:.2f} decodeMs={:.1f} queuedMs={:.0f} clock={} ddr={}",
 +                    captureMisses-captureStarved,captureStarved,skipped,disposable,
 +                    (measured+skipped)/std::max(seconds,.001),
++                    skip.Pace()/1000.0,(fedPts-b.pts)/1000.0,
 +                    line("/sys/class/vdec/clock_level"),line("/sys/class/aml_ddr/bandwidth"));
 +          CLog::Log(LOGINFO,"AM9 VPU MVC units {}",units.Summary());
 +        }
@@ -851,11 +865,21 @@ index 0000000..d82397f
 +  // driver's twelve DMA destinations at the moment of the next capture.
 +  unsigned GetAllowedReferences() override {return 6;}
 +  bool ClockedMVC() const {return vpu && mvc;}
-+  // Decide before the firmware spends time on the picture. Only at normal
-+  // speed, once the startup reservoir is out and its own stream is on screen.
++  // A skip only helps behind the packets already in the compressed buffer.
++  // Keep 1.25 s of film there instead of three or four, unless the decoder
++  // stays silent: it may need more data, or the timestamps may have jumped.
++  bool Queued(std::chrono::steady_clock::time_point now) const
++  {
++    if (!mvc || drain || speed!=DVD_PLAYSPEED_NORMAL || fedPts==DVD_NOPTS_VALUE ||
++        now-lastReady>std::chrono::milliseconds(250))
++      return false;
++    const double newest=a.videoBuffer ? a.pts : firstPts;
++    return fedPts>newest+source*30.0;
++  }
++  // Decide before the firmware spends time on the picture. Until its stream
++  // is on screen, the lead will be the reservoir that is being filled.
 +  bool Skip(const DemuxPacket& packet)
 +  {
-+    double shown=0.0;
 +    if (!mvc) return false;
 +    // A full decoder refuses the packet, which comes back unchanged.
 +    if (packet.pts==DVD_NOPTS_VALUE || packet.pts!=unitPts || packet.dts!=unitDts)
@@ -865,9 +889,13 @@ index 0000000..d82397f
 +      unitDts=packet.dts;
 +      disposable+=unitFree;
 +    }
-+    if (!unitFree || !lead.Started() || !a.videoBuffer || drain || speed!=DVD_PLAYSPEED_NORMAL ||
-+        packet.pts==DVD_NOPTS_VALUE || !mvcPresented.Read(streamId,shown) ||
-+        !skip.Take(packet.pts,a.pts-shown,source))
++    if (packet.pts==DVD_NOPTS_VALUE) return false;
++    if (firstPts==DVD_NOPTS_VALUE) firstPts=packet.pts;
++    double shown=0.0;
++    const bool visible=lead.Started() && a.videoBuffer && mvcPresented.Read(streamId,shown);
++    if (!unitFree || drain || speed!=DVD_PLAYSPEED_NORMAL ||
++        !skip.Take(packet.pts,a.videoBuffer ? a.pts : firstPts,
++                   visible ? a.pts-shown : source*5.0,source))
 +      return false;
 +    ++skipped;
 +    return true;
@@ -1004,7 +1032,9 @@ index 0000000..d82397f
 +    skipped=disposable=0;
 +    skip.Clear();
 +    units.Reset();
-+    unitPts=unitDts=DVD_NOPTS_VALUE;
++    unitPts=unitDts=firstPts=fedPts=DVD_NOPTS_VALUE;
++    lastReady={};
++    awaited=wasAwaited=false;
 +    a.Reset();
 +    b.Reset();
 +    pair={};
@@ -1057,6 +1087,15 @@ index 0000000..d82397f
 +    {
 +      if (Skip(packet)) return true;
 +      const bool accepted=vpu->AddData(packet);
++      if (mvc && accepted && packet.pts!=DVD_NOPTS_VALUE)
++      {
++        if (fedPts==DVD_NOPTS_VALUE)
++        {
++          fedPts=packet.pts;
++          lastReady=std::chrono::steady_clock::now();
++        }
++        fedPts=std::max(fedPts,packet.pts);
++      }
 +      if (vpu->AM9OpenFailed()) return true; // keep the packet for VC_REOPEN
 +      if (mvc && !frames && vpu->AM9Started())
 +      {
@@ -1733,10 +1772,10 @@ index 0000000..686d4c5
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..9efad50
+index 0000000..6d4afc3
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,295 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -1893,22 +1932,40 @@ index 0000000..9efad50
 +class MVCSkip
 +{
 +  static constexpr double RESERVE=4.0;   // source periods, of six at startup
-+  static constexpr unsigned SPACING=4;   // access units, 2 once pairs expire
 +  std::vector<double> pending;           // skipped, not yet passed by the output
-+  double seen{-1.0}, recent{-1.0e18};
-+  unsigned since{SPACING};
++  double first{-1.0}, recent{-1.0e18};
++  double pace{};                         // decoding time of a pair
 +public:
-+  void Clear(){*this=MVCSkip{};}
-+  // The compressed buffer delays the effect by up to a second: count the
-+  // skips which the decoder has not reached yet as already gained.
-+  bool Take(double pts,double ahead,double source)
++  // A seek does not change the speed of the decoder.
++  void Clear()
 +  {
-+    if(pts!=seen){seen=pts;++since;} // a full buffer offers the packet again
-+    const double expected=ahead+pending.size()*source;
-+    if(since<(expected<0.0?2:SPACING) || std::abs(pts-recent)<source*1.5 ||
-+       expected>=RESERVE*source)
++    const double kept=pace;
++    *this=MVCSkip{};
++    pace=kept;
++  }
++  double Pace() const {return pace;}
++  // The interval between two pictures that were both awaited is the decoding
++  // time. A picture found ready only tells that the decoder keeps up.
++  void Decoded(double interval,bool awaited,double source)
++  {
++    const double sample=awaited?std::clamp(interval,source*.25,source*3.0):source*.9;
++    pace=pace>0.0?pace+(sample-pace)*.03:source*1.05;
++  }
++  // The compressed buffer holds seconds of film: this packet is displayed
++  // long after the decision. Expect the reserve at that moment, from the
++  // skips not reached yet and the time the decoder loses until then.
++  bool Take(double pts,double newest,double ahead,double source)
++  {
++    if(first<0.0)first=pts;
++    const double gained=static_cast<double>(pending.size());
++    const double queued=std::clamp((pts-newest)/source-gained,0.0,240.0);
++    const double loss=std::max(0.0,(pace>0.0?pace:source*1.05)-source);
++    const double expected=ahead+gained*source-queued*loss;
++    // Let the first pictures through. Never skip two neighbours, and space
++    // the skips further apart unless pairs are about to expire.
++    if(expected>=RESERVE*source || pts<first+source*8.0 ||
++       std::abs(pts-recent)<source*(expected<source?1.5:3.5))
 +      return false;
-+    since=0;
 +    recent=pts;
 +    pending.push_back(pts);
 +    return true;
