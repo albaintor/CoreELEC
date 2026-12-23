@@ -170,6 +170,18 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
    gpu.adlaData=pack(fields);
    assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
    assert(gpu.useExternal);
+   // A retired capture is released by the next draw of the same pair. It
+   // must not stay pinned until another source picture is uploaded.
+   {
+     const unsigned uploads=gpu.dma.fallback;
+     const int retired=open("/dev/null",O_RDONLY|O_CLOEXEC);
+     assert(retired>=0 && uploads);
+     gpu.dma.pending[0]={glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0),retired};
+     glFinish();
+     assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.4f,argv[1],ids));
+     assert(fcntl(retired,F_GETFD)<0 && errno==EBADF);
+     assert(gpu.dma.fallback==uploads);
+   }
    gpu.adlaData=nullptr;
    assert(gpu.Render(frames[0],frames[1],w,h,eyes,1,.8f,argv[1],ids));
    assert(gpu.useExternal);

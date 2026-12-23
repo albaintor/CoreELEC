@@ -40,7 +40,7 @@ index 0000000..9a8b9fc
 +
 +struct am9_capture {
 +	struct dma_heap *heap;
-+	struct am9_slot slots[10], *output;
++	struct am9_slot slots[12], *output;
 +	unsigned long target;
 +	struct ge2d_context_s *ctx;
 +	struct config_para_ex_s cfg;

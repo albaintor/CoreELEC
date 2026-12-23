@@ -487,10 +487,10 @@ index 0000000..cf8d2ee
 +} // namespace AM9
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
 new file mode 100644
-index 0000000..ec15b6e
+index 0000000..51fd4d1
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Codec.cpp
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,736 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "AM9Codec.h"
 +#include "AM9Cadence.h"
@@ -787,8 +787,9 @@ index 0000000..ec15b6e
 +  }
 +  bool IsAM9Memc() const override { return true; }
 +  double GetAM9TargetFps() const override { return double(DVD_TIME_BASE)/interval; }
-+  // Six source pairs provide ~250 ms at film rates, without exhausting
-+  // the decoder's ten DMA destinations (including ADLA and GLES leases).
++  // Six source pairs provide ~250 ms at film rates. With the pair waiting for
++  // a renderer slot and the resident GLES textures they pin nine of the
++  // driver's twelve DMA destinations at the moment of the next capture.
 +  unsigned GetAllowedReferences() override {return 6;}
 +  bool ClockedMVC() const {return vpu && mvc;}
 +  void MarkClocked(VideoPicture& p)
@@ -2474,10 +2475,10 @@ index 0000000..e68b298
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..b570081
+index 0000000..c8b2fc8
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,985 @@
+@@ -0,0 +1,991 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -3243,7 +3244,10 @@ index 0000000..b570081
 +      keys[slot]=frame.serial;
 +      return true;
 +    }
++    // Count every CPU upload. A frame without a descriptor means that the
++    // driver had no free capture destination, not that sharing is disabled.
 +    if(frame.fd>=0)++dma.copied;
++    else ++dma.fallback;
 +    // Bracket only CPU reads. Never overlap DMA_BUF_SYNC with EGL sampling.
 +    struct ReadScope
 +    {
@@ -3326,6 +3330,9 @@ index 0000000..b570081
 +      nextSlot=(nextSlot+1)%3;
 +      return k;
 +    };
++    // Close retired descriptors as soon as their fence signals. Waiting for
++    // the next source upload pins a capture destination for a whole pair.
++    dma.Collect(false);
 +    times.Frame(adlaData!=nullptr);
 +    int i=slot(a.serial,b.serial);
 +    if(!Upload(i,a)){error="Invalid source planes";return false;}
@@ -3551,7 +3558,7 @@ index 0000000..adc35e3
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9Import.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Import.h
 new file mode 100644
-index 0000000..18cd836
+index 0000000..fa3561e
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9Import.h
 @@ -0,0 +1,140 @@
@@ -3575,7 +3582,7 @@ index 0000000..18cd836
 +  PFNEGLDESTROYIMAGEKHRPROC destroy{};
 +  Target target{};
 +  bool disabled{},checked{};
-+  unsigned imported{},copied{},reused{};
++  unsigned imported{},copied{},reused{},fallback{};
 +  bool reuseFailed{};
 +  int live[3]{-1,-1,-1};
 +  struct Fence {GLsync sync{};int fd{-1};};
@@ -3602,7 +3609,7 @@ index 0000000..18cd836
 +    Collect(true);
 +    for(auto& fd:live)if(fd>=0){close(fd);fd=-1;}
 +    checked=disabled=false;
-+    imported=copied=reused=0;
++    imported=copied=reused=fallback=0;
 +    reuseFailed=false;
 +  }
 +  void Retire(int slot)
@@ -3946,7 +3953,7 @@ index 2df1152..883e841 100644
    // Feature support
    virtual bool SupportsMultiPassRendering() = 0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..d7217b9 100644
+index 92b060b..30df1b7 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -4162,8 +4169,8 @@ index 92b060b..d7217b9 100644
 +            {
 +              CLog::Log(LOGINFO,"AM9 RIFE ADLA interpolated={} fallbackFast={} historyPairs={} eyeReuse={}",g.used,g.missed,g.historyPairs,g.eyeReuse);
 +              if(g.dma.imported || g.dma.copied)
-+                CLog::Log(LOGINFO,"AM9 GLES DMA-BUF imported={} uploaded={} disabled={} reused={} retry={}",
-+                          g.dma.imported,g.dma.copied,g.dma.disabled || g.skipImport,g.dma.reused,g.dma.reuseFailed);
++                CLog::Log(LOGINFO,"AM9 GLES DMA-BUF imported={} uploaded={} noSlot={} disabled={} reused={} retry={}",
++                          g.dma.imported,g.dma.copied,g.dma.fallback,g.dma.disabled || g.skipImport,g.dma.reused,g.dma.reuseFailed);
 +              auto& t=g.times.samples;
 +              CLog::Log(LOGINFO,"AM9 GLES profile upload/motion/warp CPUms={:.2f}/{:.2f}/{:.2f} GPUms={:.2f}/{:.2f}/{:.2f} samples={}/{}/{} timer={} compact={} projection={}",
 +                        t[0].CPU(),t[1].CPU(),t[2].CPU(),t[0].GPUms(),t[1].GPUms(),t[2].GPUms(),
