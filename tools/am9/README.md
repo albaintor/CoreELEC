@@ -131,7 +131,9 @@ En 2D, Ultimate sélectionne le modèle 256 × 128 puis 192 × 96 ou 128 × 64 s
 
 À 23,976 i/s, le budget moyen pour les calculs ADLA est de 41,7 ms par paire, soit 20,85 ms par œil en stéréo avec le traitement séquentiel actuel. Vérifier aussi `submitted/s`, `skipped` et `fallbackFast` sur une scène de 30 secondes.
 
-En 3D, Ultimate sélectionne le modèle 192 × 96 jusqu’à 25 i/s environ, puis 128 × 64. Avec le VPU en MVC et ADLA, le décodeur conserve cinq images de sortie en avance.
+En 3D, Ultimate sélectionne le modèle 192 × 96 jusqu’à 25 i/s environ, puis 128 × 64. Avec le VPU en MVC et ADLA, deux fils préparent les yeux en parallèle. Le décodeur conserve de deux à cinq sorties et libère les champs prêts avant la capture suivante. À vitesse normale et à fréquence concordante, le rendu conserve les images en retard de moins de trois rafraîchissements. Au-delà, il peut sauter des images pour rattraper le son.
+
+La trace `AM9 MEMC MVC queue` résume 300 décisions de présentation. `ageMs` mesure le retard moyen de la première image en file au moment du choix, `solo` compte les décisions avec une seule image disponible, et `drops` les images écartées dans cette file. `AM9 RIFE prepare` chronomètre la préparation CPU des entrées en dehors de l’inférence.
 
 Pour une source stéréo en 192 × 96 Midpoint adaptatif, `trajectory=stereo-v1` indique une correction locale des déplacements à partir des deux images de luminance. Elle est désactivée si le débit de soumission descend sous 95 % de la cible lorsque les résultats ADLA dominent. Pour comparer le même passage sans correction, créer `touch /storage/.config/am9-no-stereo-refine` et rouvrir le film. Supprimer ce fichier pour réactiver la correction à la lecture suivante.
 

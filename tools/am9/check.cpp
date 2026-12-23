@@ -82,6 +82,22 @@ int main(int argc,char** argv)
     for(int i=1;i<=5;++i) assert(!q.Push(Frame{i},out));
     q.Clear();
     assert(!q.Pop(out));
+    for(int i=1;i<=5;++i) assert(!q.Push(Frame{i},out));
+    assert(!q.ReleaseReady(out,[](const Frame& f){return f.id>1;}));
+    for(int i=1;i<=3;++i)
+    {
+      assert(q.ReleaseReady(out,[](const Frame&){return true;}));
+      assert(out.id==i);
+    }
+    assert(!q.ReleaseReady(out,[](const Frame&){return true;}));
+    assert(q.Pop(out) && out.id==4);
+    assert(q.Pop(out) && out.id==5);
+    const double period=1001000.0/60;
+    const double fps=60000.0/1001;
+    assert(AM9::KeepStereoFrame(2.5*period,period,fps));
+    assert(!AM9::KeepStereoFrame(3*period,period,fps));
+    assert(!AM9::KeepStereoFrame(-period,period,fps));
+    assert(!AM9::KeepStereoFrame(period,20000,fps));
   }
   Edge264MvcFrame partial{};
   assert(AM9::ViewIndex(partial,0,false)==-1);
