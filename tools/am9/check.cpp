@@ -111,6 +111,7 @@ int main(int argc,char** argv)
     assert(mvc.Open(config.data(),config.size(),annex));
     for (int pass=0;pass<2;++pass)
     {
+      const unsigned before=mvc.extensions;
       int decoded=0,distinct=0;
       auto read=[&] {
         while (!mvc.ready.empty())
@@ -149,6 +150,7 @@ int main(int argc,char** argv)
       read();
       std::cout<<"pairs "<<decoded<<" distinct "<<distinct<<std::endl;
       assert(decoded==32 && distinct>0);
+      assert(mvc.subsets && mvc.extensions-before==32 && !mvc.rejected);
       mvc.Reset();
     }
   }
