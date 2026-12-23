@@ -121,6 +121,36 @@ int main(int argc,char** argv)
     assert(clock.tick==before);
     const double after=clock.Sample(previous+period*6,origin,fps,1,false,false);
     assert(std::abs(after-previous-period*6)<.01 && clock.tick==before+6);
+    // Start between two refreshes. Microseconds of jitter around half a
+    // period must not alternate repeated and skipped ticks. The clock also
+    // drifts, jumps by a fractional refresh, and never moves backwards.
+    for(const double offset:{-.5,-.25,0.,.25,.5})
+      for(const double drift:{-20e-6,0.,20e-6})
+      {
+        AM9::MVCClock shifted;
+        shifted.Sample(origin,origin,fps,1,false,true);
+        double last=origin;
+        unsigned repeated=0,skipped=0,corrections=0;
+        for(int n=-20;n<36000;++n)
+        {
+          const double jump=n>=18000?1.5:0.;
+          const double jitter=((n*7919)%401-200)*1.5;
+          const double at=shifted.Sample(origin+(n+offset+jump)*period*(1.+drift)+jitter,
+                                         origin,fps,1,false,false);
+          const double delta=(at-last)/period;
+          assert(delta>-.01);
+          if(n>2 && std::abs(n-18000)>5)
+          {
+            if(delta<.5)++repeated;
+            else if(delta>1.5)++skipped;
+            assert(std::abs(at-(origin+(n+offset+jump)*period*(1.+drift)))<period);
+          }
+          else if(n>17990 && std::abs(delta-1.)>.5)++corrections;
+          last=at;
+        }
+        assert(repeated+skipped<=1 && corrections<=2);
+      }
+    std::cout<<"MVC half-refresh offsets, drift and clock jump stay locked"<<std::endl;
     // Replay a decoder with the measured deficit (116 pairs in 5 s).
     // Compare the old per-pair inference gate to a real six-pair preroll.
     for(const double rate:{23.976,23.2})
