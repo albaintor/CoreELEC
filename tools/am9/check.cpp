@@ -94,10 +94,76 @@ int main(int argc,char** argv)
     assert(q.Pop(out) && out.id==5);
     const double period=1001000.0/60;
     const double fps=60000.0/1001;
-    assert(AM9::KeepStereoFrame(2.5*period,period,fps));
-    assert(!AM9::KeepStereoFrame(3*period,period,fps));
-    assert(!AM9::KeepStereoFrame(-period,period,fps));
-    assert(!AM9::KeepStereoFrame(period,20000,fps));
+    // Clocked mode releases the oldest ready source pair without
+    // withholding two additional intervals for the old output-slot policy.
+    assert(!q.Push(Frame{1},out,3));
+    assert(q.ReleaseReady(out,[](const Frame&){return true;},0) && out.id==1);
+    for(int i=1;i<=3;++i)assert(!q.Push(Frame{i},out,3));
+    assert(!q.ReleaseReady(out,[](const Frame&){return false;},0));
+    assert(q.Push(Frame{4},out,3) && out.id==1);
+    for(int i=2;i<=4;++i) assert(q.Pop(out) && out.id==i);
+    // 24 -> 60 clock lattice, including rounded PTS and repeated eye draws.
+    AM9::MVCClock clock;
+    const double origin=2539303683.0;
+    const double source=1001000.0/24;
+    unsigned generated=0,held=0;
+    for(int n=0;n<6000;++n)
+    {
+      const double target=origin+n*period;
+      const double jitter=(n%3-1)*1500.0;
+      const double at=clock.Sample(target+jitter,origin,fps,1,false,false);
+      assert(std::abs(at-target)<.01);
+      const auto tick=clock.tick;
+      assert(clock.Sample(target+jitter+100,origin,fps,1,false,false)==at);
+      assert(clock.tick==tick);
+      const double pair=origin+std::floor(n*24.0/60+1e-8)*source;
+      const float phase=AM9::MVCPhase(at,pair,source);
+      assert(phase>=0.f && phase<=1.f);
+      assert(AM9::MVCPairDue(pair,at));
+      assert(!AM9::MVCPairDue(pair+source,at));
+      if(phase>.025f && phase<.999f)++generated;
+      if(phase>=.999f)++held;
+    }
+    assert(generated==4800 && held==0);
+    const auto before=clock.tick;
+    const double previous=clock.pts;
+    assert(clock.Sample(previous+period*10,origin,fps,1,true,false)==previous);
+    assert(clock.tick==before);
+    const double after=clock.Sample(previous+period*6,origin,fps,1,false,false);
+    assert(std::abs(after-previous-period*6)<.01 && clock.tick==before+6);
+    // Seek resets the origin and pauses freeze the chosen source time.
+    assert(clock.Sample(origin-5000000,origin-5000000,fps,2,false,true)==origin-5000000);
+    assert(AM9::MVCPhase(origin-1000,origin,source)==0.f);
+    assert(AM9::MVCPhase(origin+source*2,origin,source)==1.f);
+    std::cout<<"MVC display-clock 6000 ticks, 4800 interpolations, no obsolete phases"<<std::endl;
+    // Source pairs become ready in bursts, not at display cadence. Buffer
+    // normal decode/NPU latency; after a temporary stall, retain the
+    // endpoint and select only the pair that covers the current clock.
+    int latest=-1,active=-1,skips=0,under=0;
+    for(int n=0;n<6000;++n)
+    {
+      const double now=n*period;
+      const double wall=now+120000.0;
+      while(latest<2401)
+      {
+        const int next=latest+1;
+        const double readyAt=next*source+source+35000.0+(next%5)*2000.0+
+                             (next>=600 && next<604?210000.0:0.0);
+        if(readyAt>wall)break;
+        latest=next;
+      }
+      int best=active;
+      for(int k=active+1;k<=latest && AM9::MVCPairDue(k*source,now);++k)best=k;
+      if(best>active+1)skips+=best-active-1;
+      active=best;
+      assert(active>=0);
+      const auto phase=AM9::MVCPhase(now,active*source,source);
+      if(now>active*source+source+1000.0){++under;assert(phase==1.f);}
+      if(n>1550)
+        assert(std::abs(now-(active*source+double(phase)*source))<1500.0);
+    }
+    assert(under>0 && under<30 && skips>0 && skips<8);
+    std::cout<<"MVC burst/stall simulation: held="<<under<<" obsolete pairs="<<skips<<std::endl;
   }
   Edge264MvcFrame partial{};
   assert(AM9::ViewIndex(partial,0,false)==-1);
