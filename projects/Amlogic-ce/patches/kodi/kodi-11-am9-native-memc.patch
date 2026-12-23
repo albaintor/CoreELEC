@@ -144,13 +144,13 @@ index 99285d6..e412b4b 100644
    {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
 new file mode 100644
-index 0000000..48f57df
+index 0000000..df4133d
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Adla.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,367 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
-+#include "AM9Motion.h"
++#include "AM9Align.h"
 +#include "utils/log.h"
 +#include <atomic>
 +#include <chrono>
@@ -160,6 +160,7 @@ index 0000000..48f57df
 +#include <functional>
 +#include <memory>
 +#include <mutex>
++#include <sys/resource.h>
 +#include <thread>
 +#include <unistd.h>
 +
@@ -220,6 +221,9 @@ index 0000000..48f57df
 +    std::vector<std::shared_ptr<AdlaFlow>> fields;
 +    std::shared_ptr<std::vector<float>> pixels;
 +    int eyes{}, inputs{};
++    std::shared_ptr<const StereoLuma> luma[2];
++    float fitX{1.f},fitY{1.f};
++    int width{},height{};
 +  };
 +  std::mutex mutex;
 +  std::condition_variable cv;
@@ -227,15 +231,72 @@ index 0000000..48f57df
 +  // Only the producer mutates this cache. Shared buffers are immutable
 +  // once submitted, including while the worker is reading the previous pair.
 +  std::shared_ptr<const std::vector<float>> previous;
++  std::shared_ptr<const StereoLuma> previousLuma;
 +  uint64_t previousId{};
 +  bool stop{};
 +  std::atomic<bool> healthy{true};
 +  const int W,H;
 +  const bool exact;
++  // Aligned vectors for the stereo midpoint model only.
++  const bool refine;
++  std::deque<Job> unaligned;
++  std::condition_variable alignReady;
++  std::thread alignment;
 +  std::unique_ptr<StereoPrep> prep;
 +  unsigned prepared{};
 +  double prepMs{};
 +  std::thread worker;
++  // The pair was submitted several source periods ahead: yield to the render
++  // and audio threads. Pass the network vectors through when running late.
++  void AlignWork()
++  {
++    setpriority(PRIO_PROCESS,0,5);
++    Aligner aligner;
++    std::vector<FlowHalf> out;
++    unsigned completed=0,skipped=0;
++    double sum=0,longest=0;
++    for(;;)
++    {
++      Job job;
++      bool late=false;
++      {
++        std::unique_lock lock(mutex);
++        alignReady.wait(lock,[this]{return stop || !unaligned.empty();});
++        if(stop)break;
++        job=std::move(unaligned.front());
++        unaligned.pop_front();
++        late=unaligned.size()>1;
++      }
++      auto& field=*job.fields.front();
++      if(late)++skipped;
++      else if(job.fields.front().use_count()>1)
++      {
++        const auto begin=Clock::now();
++        const int gw=Aligner::Cells(job.width),gh=Aligner::Cells(job.height);
++        const size_t cells=size_t(gw)*gh*4;
++        out.resize(cells*job.eyes);
++        for(int eye=0;eye<job.inputs;++eye)
++          aligner.Run((*job.luma[0])[eye],(*job.luma[1])[eye],field.data.data()+eye*W*H*4,W,
++                      job.fitX,job.fitY,job.width,job.height,out.data()+eye*cells);
++        if(job.inputs<job.eyes)std::copy_n(out.data(),cells,out.data()+cells);
++        field.data.assign(out.begin(),out.end());
++        field.gridW=gw;
++        field.gridH=gh;
++        const double ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
++        sum+=ms;
++        longest=std::max(longest,ms);
++        ++completed;
++      }
++      field.ready.store(true,std::memory_order_release);
++      if(completed+skipped>=120)
++      {
++        CLog::Log(LOGINFO,"AM9 RIFE align avgMs={:.2f} maxMs={:.2f} late={}",
++                  completed?sum/completed:0.,longest,skipped);
++        completed=skipped=0;
++        sum=longest=0;
++      }
++    }
++  }
 +  void Work()
 +  {
 +    void* lib=dlopen("/usr/lib/librife-adla.so",RTLD_NOW|RTLD_LOCAL);
@@ -288,7 +349,18 @@ index 0000000..48f57df
 +        if(job.inputs<job.eyes)
 +          std::copy_n(field->data.data(),W*H*4,field->data.data()+W*H*4);
 +        if(job.inputs<job.eyes)field->pan[1]=field->pan[0];
-+        field->ready.store(true,std::memory_order_release);
++        if(job.luma[0] && job.luma[1])
++        {
++          Job next=job;
++          next.fields={field};
++          next.pixels.reset();
++          {
++            std::lock_guard lock(mutex);
++            unaligned.push_back(std::move(next));
++          }
++          alignReady.notify_one();
++        }
++        else field->ready.store(true,std::memory_order_release);
 +        sum+=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
 +        if(++completed==1 || completed%120==0)
 +          CLog::Log(LOGINFO,"AM9 RIFE ADLA completed={} views={} {}x{} exact={} avg={:.2f}ms inputs={} panEyes={}",
@@ -300,12 +372,19 @@ index 0000000..48f57df
 +    dlclose(lib);
 +  }
 +public:
-+  explicit Adla(int mode):W(mode==4?256:mode>=2?192:128),H(W/2),exact(mode==1 || mode==2),worker(&Adla::Work,this){}
++  explicit Adla(int mode):W(mode==4?256:mode>=2?192:128),H(W/2),exact(mode==1 || mode==2),
++    refine(mode==3 && access("/storage/.config/am9-no-align",F_OK)!=0)
++  {
++    if(refine)alignment=std::thread(&Adla::AlignWork,this);
++    worker=std::thread(&Adla::Work,this);
++  }
 +  ~Adla()
 +  {
 +    {std::lock_guard lock(mutex);stop=true;}
 +    cv.notify_one();
++    alignReady.notify_one();
 +    worker.join();
++    if(alignment.joinable())alignment.join();
 +  }
 +  bool Reuses(uint64_t id,int inputs) const
 +  {
@@ -357,11 +436,28 @@ index 0000000..48f57df
 +        table[k][1]=std::clamp((center+delta)&~1,0,extent-2);
 +      }
 +    };
++    // The renderer reads vectors in source pixels, on both eyes of a pair.
++    const bool aligns=refine && clockedMVC && eyes==2;
++    std::shared_ptr<StereoLuma> luma,firstLuma;
++    if(aligns)
++    {
++      luma=std::make_shared<StereoLuma>();
++      if(!reuse || !previousLuma)firstLuma=std::make_shared<StereoLuma>();
++      job.fitX=fitX;
++      job.fitY=fitY;
++      job.width=w;
++      job.height=h;
++      if(firstLuma)job.luma[0]=firstLuma;
++      else job.luma[0]=previousLuma;
++      job.luma[1]=luma;
++    }
 +    int xs[256][2],ys[128][2];
 +    axis(xs,W,w,fitX,dx);
 +    axis(ys,H,h,fitY,dy);
 +    auto prepare=[&](int eye)
 +    {
++      if(luma)(*luma)[eye].Build(b.plane[0]+eye*w,b.stride[0],w,h);
++      if(firstLuma)(*firstLuma)[eye].Build(a.plane[0]+eye*w,a.stride[0],w,h);
 +      float* dest=job.pixels->data()+eye*2*plane;
 +      for(auto* img:{&a,&b})
 +      {
@@ -406,6 +502,7 @@ index 0000000..48f57df
 +      prepared=0;
 +    }
 +    previous=job.pixels;
++    previousLuma=luma;
 +    previousId=idB;
 +    {
 +      std::lock_guard lock(mutex);
@@ -415,6 +512,384 @@ index 0000000..48f57df
 +    }
 +    cv.notify_one();
 +    return result;
++  }
++};
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Align.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Align.h
+new file mode 100644
+index 0000000..23cf6e4
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Align.h
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "AM9Motion.h"
++#include <memory>
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++namespace AM9
++{
++// Quarter, eighth and sixteenth size luma of one eye, with repeated edges.
++// Samples hold 64 times the source average, so differences fit 16 bits.
++struct EyeLuma
++{
++  static constexpr int PAD=12;
++  static constexpr float WHITE=16320.f;
++  struct Plane
++  {
++    int w{},h{},stride{};
++    std::vector<int16_t> data;
++    void Init(int width,int height)
++    {
++      w=width;
++      h=height;
++      stride=w+2*PAD;
++      data.resize(size_t(stride)*(h+2*PAD));
++    }
++    int16_t* Row(int y){return data.data()+size_t(y+PAD)*stride+PAD;}
++    const int16_t* Row(int y) const {return data.data()+size_t(y+PAD)*stride+PAD;}
++    void Extend()
++    {
++      for(int y=0;y<h;++y)
++      {
++        int16_t* row=Row(y);
++        std::fill_n(row-PAD,PAD,row[0]);
++        std::fill_n(row+w,PAD,row[w-1]);
++      }
++      for(int y=1;y<=PAD;++y)
++      {
++        std::copy_n(Row(0)-PAD,stride,Row(-y)-PAD);
++        std::copy_n(Row(h-1)-PAD,stride,Row(h-1+y)-PAD);
++      }
++    }
++  } level[3];
++  void Build(const uint8_t* src,int stride,int width,int height)
++  {
++    level[0].Init(width/4,height/4);
++    for(int y=0;y<level[0].h;++y)
++    {
++      const uint8_t* s=src+size_t(y)*4*stride;
++      int16_t* out=level[0].Row(y);
++      int x=0;
++#if defined(__ARM_NEON)
++      for(;x+8<=level[0].w;x+=8,s+=32)
++      {
++        uint16x8_t left=vpaddlq_u8(vld1q_u8(s)),right=vpaddlq_u8(vld1q_u8(s+16));
++        for(int k=1;k<4;++k)
++        {
++          left=vpadalq_u8(left,vld1q_u8(s+k*stride));
++          right=vpadalq_u8(right,vld1q_u8(s+k*stride+16));
++        }
++        vst1q_s16(out+x,vreinterpretq_s16_u16(vshlq_n_u16(vpaddq_u16(left,right),2)));
++      }
++#endif
++      for(;x<level[0].w;++x,s+=4)
++      {
++        int sum=0;
++        for(int k=0;k<4;++k)
++          sum+=s[k*stride]+s[k*stride+1]+s[k*stride+2]+s[k*stride+3];
++        out[x]=static_cast<int16_t>(sum*4);
++      }
++    }
++    level[0].Extend();
++    for(int n=1;n<3;++n)
++    {
++      const Plane& from=level[n-1];
++      Plane& to=level[n];
++      to.Init(std::max(1,from.w/2),std::max(1,from.h/2));
++      for(int y=0;y<to.h;++y)
++      {
++        const int16_t *p=from.Row(2*y),*q=from.Row(2*y+1);
++        int16_t* out=to.Row(y);
++        for(int x=0;x<to.w;++x)
++          out[x]=static_cast<int16_t>((p[2*x]+p[2*x+1]+q[2*x]+q[2*x+1]+2)>>2);
++      }
++      to.Extend();
++    }
++  }
++};
++using StereoLuma=std::array<EyeLuma,2>;
++
++// RIFE barely reports a motion below one pixel of its own input, eleven
++// source pixels in stereo. Start from its vectors and align them on the
++// source pictures, from wide areas to small ones. This runs on the CPU while
++// the pair waits for its turn: on the GPU it competes with the refresh.
++class Aligner
++{
++  typedef int16_t Lanes __attribute__((vector_size(16)));
++  typedef float Quad __attribute__((vector_size(16)));
++  struct Vector {float x,y;};
++  struct Field
++  {
++    int w{},h{};
++    std::vector<Vector> v;
++    // Same positions as a linear GL texture with clamped edges.
++    Vector At(float x,float y) const
++    {
++      x=std::clamp(x-.5f,0.f,float(w-1));
++      y=std::clamp(y-.5f,0.f,float(h-1));
++      const int i=int(x),j=int(y),r=std::min(i+1,w-1)-i,d=(std::min(j+1,h-1)-j)*w;
++      const Vector* p=&v[size_t(j)*w+i];
++      x-=i;
++      y-=j;
++      const float a=(1-x)*(1-y),b=x*(1-y),c=(1-x)*y,e=x*y;
++      return {a*p[0].x+b*p[r].x+c*p[d].x+e*p[d+r].x,
++              a*p[0].y+b*p[r].y+c*p[d].y+e*p[d+r].y};
++    }
++  } net,field[3];
++
++  static Lanes Load(const int16_t* p)
++  {
++    Lanes v;
++    std::memcpy(&v,p,sizeof(v));
++    return v;
++  }
++  // Rounded product by a fraction of 32768.
++  static Lanes Scale(Lanes a,Lanes b)
++  {
++#if defined(__ARM_NEON)
++    return (Lanes)vqrdmulhq_s16((int16x8_t)a,(int16x8_t)b);
++#else
++    Lanes r;
++    for(int k=0;k<8;++k)r[k]=static_cast<int16_t>((a[k]*b[k]+16384)>>15);
++    return r;
++#endif
++  }
++  // Corners of the two sample patches, half of the motion on each picture.
++  struct Corners
++  {
++    const int16_t *a,*b;
++    int strideA,strideB;
++    Lanes ax,ay,bx,by;
++  };
++  template<int ROWS> static inline Corners Place(const EyeLuma::Plane& a,const EyeLuma::Plane& b,
++                                                 float x,float y,Vector v)
++  {
++    // Positive coordinates in the padded plane: truncation rounds down.
++    constexpr float pad=EyeLuma::PAD,rise=pad-ROWS/2;
++    const Quad low={1.f,1.f,1.f,1.f};
++    const Quad high={a.w+2*pad-10.f,a.h+2*pad-ROWS-2.f,b.w+2*pad-10.f,b.h+2*pad-ROWS-2.f};
++    const Quad half={-.5f*v.x,-.5f*v.y,.5f*v.x,.5f*v.y};
++    Quad p=Quad{x+pad-2.f,y+rise,x+pad-2.f,y+rise}+half;
++    p=p<low?low:p;
++    p=p>high?high:p;
++    typedef int Ints __attribute__((vector_size(16)));
++    const Ints whole=__builtin_convertvector(p,Ints);
++    const Ints part=__builtin_convertvector((p-__builtin_convertvector(whole,Quad))*32767.f,Ints);
++    return {a.data.data()+ptrdiff_t(whole[1])*a.stride+whole[0],
++            b.data.data()+ptrdiff_t(whole[3])*b.stride+whole[2],a.stride,b.stride,
++            Lanes{}+int16_t(part[0]),Lanes{}+int16_t(part[1]),
++            Lanes{}+int16_t(part[2]),Lanes{}+int16_t(part[3])};
++  }
++  // Rows of eight linear samples, one pixel apart, from a fractional corner.
++  template<int ROWS> static inline void Patch(const int16_t* s,int stride,Lanes fx,Lanes fy,Lanes* out)
++  {
++    Lanes above=Load(s);
++    above+=Scale(Load(s+1)-above,fx);
++#pragma GCC unroll 8
++    for(int k=0;k<ROWS;++k)
++    {
++      s+=stride;
++      Lanes row=Load(s);
++      row+=Scale(Load(s+1)-row,fx);
++      out[k]=above+Scale(row-above,fy);
++      above=row;
++    }
++  }
++  static inline Lanes Gap(Lanes a,Lanes b)
++  {
++    const Lanes most=Lanes{}+int16_t(EyeLuma::WHITE*.15f);
++#if defined(__ARM_NEON)
++    return (Lanes)vminq_s16(vabdq_s16((int16x8_t)a,(int16x8_t)b),(int16x8_t)most);
++#else
++    Lanes d=a-b;
++    d=d<0?-d:d;
++    return d<most?d:most;
++#endif
++  }
++  static inline int Total(Lanes v)
++  {
++#if defined(__ARM_NEON)
++    return vaddlvq_s16((int16x8_t)v);
++#else
++    return v[0]+v[1]+v[2]+v[3]+v[4]+v[5]+v[6]+v[7];
++#endif
++  }
++  template<int FIRST> static inline Quad Three(Lanes v)
++  {
++#if defined(__ARM_NEON)
++    const int16x8_t t=vextq_s16((int16x8_t)v,(int16x8_t)v,FIRST);
++    return (Quad)vcvtq_f32_s32(vmovl_s16(vget_low_s16(t)));
++#else
++    return Quad{float(v[FIRST]),float(v[FIRST+1]),float(v[FIRST+2]),0.f};
++#endif
++  }
++  // Mean absolute difference on 5 by 3 samples.
++  static float Cost(const EyeLuma::Plane& a,const EyeLuma::Plane& b,float x,float y,Vector v)
++  {
++    const Corners c=Place<3>(a,b,x,y,v);
++    Lanes p[3],q[3];
++    Patch<3>(c.a,c.strideA,c.ax,c.ay,p);
++    Patch<3>(c.b,c.strideB,c.bx,c.by,q);
++    const Lanes used={-1,-1,-1,-1,-1,0,0,0};
++    const Lanes sum=(Gap(p[0],q[0])+Gap(p[1],q[1])+Gap(p[2],q[2]))&used;
++    return Total(sum)*(1.f/(15.f*EyeLuma::WHITE));
++  }
++  // One least squares step on 3 by 3 samples. Also the difference before it.
++  static Vector Step(const EyeLuma::Plane& a,const EyeLuma::Plane& b,float x,float y,Vector v,
++                     float& difference)
++  {
++    const Corners c=Place<5>(a,b,x,y,v);
++    Lanes p[5],q[5],s[5];
++    Patch<5>(c.a,c.strideA,c.ax,c.ay,p);
++    Patch<5>(c.b,c.strideB,c.bx,c.by,q);
++#pragma GCC unroll 5
++    for(int k=0;k<5;++k)s[k]=p[k]+q[k];
++    const Lanes used={-1,-1,-1,-1,-1,0,0,0};
++    const Lanes sum=(Gap(p[1],q[1])+Gap(p[2],q[2])+Gap(p[3],q[3]))&used;
++    difference=Total(sum)*(1.f/(15.f*EyeLuma::WHITE));
++    constexpr float unit=1.f/EyeLuma::WHITE;
++    Quad xx{},xy{},yy{},rx{},ry{};
++#pragma GCC unroll 3
++    for(int k=1;k<4;++k)
++    {
++      const Quad d=Three<1>(p[k]-q[k])*unit;
++      const Quad gx=(Three<2>(s[k])-Three<0>(s[k]))*(unit*.25f);
++      const Quad gy=(Three<1>(s[k+1])-Three<1>(s[k-1]))*(unit*.25f);
++      const Quad w=1.f/(1.f+200.f*d*d);
++      const Quad wx=w*gx,wy=w*gy;
++      xx+=wx*gx;
++      xy+=wx*gy;
++      yy+=wy*gy;
++      rx+=wx*d;
++      ry+=wy*d;
++    }
++    auto total=[](Quad t){return t[0]+t[1]+t[2];};
++    const float hx=total(xx)+.0001f,hy=total(yy)+.0001f,h=total(xy);
++    const float gx=total(rx),gy=total(ry),scale=1.f/(hx*hy-h*h);
++    return {std::clamp((hy*gx-h*gy)*scale,-1.f,1.f),std::clamp((hx*gy-h*gx)*scale,-1.f,1.f)};
++  }
++
++public:
++  static constexpr int CELL=12;
++  // Match good enough to keep the wider vector, distance in pixels of a level
++  // below which two vectors count as one, and a step too small to continue.
++  static constexpr float GOOD=.012f,NEAR=.25f,STILL=.05f;
++  static int Cells(int extent,int cell=CELL){return (extent+cell-1)/cell;}
++  // Network vectors in, source pixel vectors at the same instant out.
++  void Run(const EyeLuma& a,const EyeLuma& b,const FlowHalf* flow,int netWidth,
++           float fitX,float fitY,int width,int height,FlowHalf* out)
++  {
++    net.w=netWidth;
++    net.h=netWidth/2;
++    net.v.resize(size_t(net.w)*net.h);
++    const float sx=width/(fitX*net.w),sy=height/(fitY*net.h);
++    for(size_t k=0;k<net.v.size();++k)
++      net.v[k]={float(flow[4*k])*sx,float(flow[4*k+1])*sy};
++    struct Level {int cell,plane,rounds;float reach;};
++    static constexpr Level levels[]={{64,2,5,1.f},{24,1,3,.75f},{CELL,0,1,.75f}};
++    for(int n=0;n<3;++n)
++    {
++      const Level& l=levels[n];
++      const EyeLuma::Plane &pa=a.level[l.plane],&pb=b.level[l.plane];
++      const float unit=float(4<<l.plane),down=1.f/unit;
++      Field& f=field[n];
++      f.w=Cells(width,l.cell);
++      f.h=Cells(height,l.cell);
++      f.v.resize(size_t(f.w)*f.h);
++      const float stepX=1.f/f.w,stepY=1.f/f.h;
++      for(int j=0;j<f.h;++j)for(int i=0;i<f.w;++i)
++      {
++        const float u=(i+.5f)*stepX,t=(j+.5f)*stepY;
++        const float x=u*width*down-.5f,y=t*height*down-.5f;
++        auto network=[&]{
++          const Vector p=net.At(((u-.5f)*fitX+.5f)*net.w,((t-.5f)*fitY+.5f)*net.h);
++          return Vector{p.x*down,p.y*down};
++        };
++        Vector v;
++        if(!n)v=network();
++        else
++        {
++          const Field& wider=field[n-1];
++          const float wx=u*wider.w,wy=t*wider.h;
++          v=wider.At(wx,wy);
++          v={v.x*down,v.y*down};
++          float best=Cost(pa,pb,x,y,v);
++          if(best>GOOD)
++          {
++            // On a contour, a neighbour holds the motion of the right surface.
++            Vector tried[6]={v};
++            int count=1;
++            best-=.002f;
++            for(int k=0;k<5;++k)
++            {
++              Vector c;
++              if(!k)c=network();
++              else
++              {
++                c=wider.At(wx+(k==1?-1:k==2?1:0),wy+(k==3?-1:k==4?1:0));
++                c={c.x*down,c.y*down};
++              }
++              bool known=false;
++              for(int m=0;m<count;++m)
++                known|=std::abs(c.x-tried[m].x)+std::abs(c.y-tried[m].y)<NEAR;
++              if(known)continue;
++              tried[count++]=c;
++              const float cost=Cost(pa,pb,x,y,c)+(k?.002f:0.f);
++              if(cost<best){best=cost;v=c;}
++            }
++          }
++        }
++        const Vector from=v;
++        // Every step also checks the previous one. Check a large last step too.
++        float after=1.f;
++        Vector last=v;
++        for(int k=0;k<l.rounds;++k)
++        {
++          float now;
++          const Vector move=Step(pa,pb,x,y,v,now);
++          if(now>after+.003f){v=last;break;}
++          after=now;
++          last=v;
++          v={v.x+move.x,v.y+move.y};
++          const float size=std::abs(move.x)+std::abs(move.y);
++          if(size<STILL)break;
++          if(k+1==l.rounds && size>.5f)
++          {
++            now=Cost(pa,pb,x,y,v);
++            if(now>after+.003f)v=last;
++            else after=now;
++          }
++        }
++        // The network is wrong by about one of its pixels, not by more.
++        // Without a match (hidden surface, extreme motion) its smooth vectors
++        // tear less than cells that each settle on their own.
++        const float dx=v.x-from.x,dy=v.y-from.y,drift=dx*dx+dy*dy;
++        if(drift>l.reach*l.reach)
++        {
++          const float part=l.reach/std::sqrt(drift);
++          v={from.x+dx*part,from.y+dy*part};
++        }
++        if(after>.03f)
++        {
++          float doubt=std::min((after-.03f)*20.f,1.f);
++          doubt*=doubt*(3.f-2.f*doubt);
++          const Vector neural=network();
++          v={v.x+(neural.x-v.x)*doubt,v.y+(neural.y-v.y)*doubt};
++        }
++        f.v[size_t(j)*f.w+i]={v.x*unit,v.y*unit};
++      }
++    }
++    for(const Vector& v:field[2].v)
++    {
++      out[0]=FlowHalf(v.x);
++      out[1]=FlowHalf(v.y);
++      out[2]=FlowHalf(.5f);
++      out[3]=FlowHalf(1.f);
++      out+=4;
++    }
 +  }
 +};
 +}
@@ -1797,10 +2272,10 @@ index 0000000..686d4c5
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
 new file mode 100644
-index 0000000..38a9102
+index 0000000..88b3f1f
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AM9Motion.h
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,390 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -2157,6 +2632,8 @@ index 0000000..38a9102
 +  bool exact{};
 +  std::atomic<bool> ready{false};
 +  std::array<std::array<float,3>,2> pan{};
++  // Set when data holds source pixel vectors on this grid for each eye.
++  int gridW{},gridH{};
 +  std::vector<FlowHalf> data;
 +};
 +
@@ -2348,7 +2825,7 @@ index 0bc9a7f..def61db 100644
    std::mutex       m_amlVideoFileMutex;
    std::deque<DequeuedFrame> m_dequeuedFrames;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
-index 6e8283c..28ee578 100644
+index 6e8283c..d26c34a 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
 @@ -1,8 +1,14 @@
@@ -2363,7 +2840,7 @@ index 6e8283c..28ee578 100644
 +set_source_files_properties(edge264/src/edge264mvc.c PROPERTIES
 +  COMPILE_OPTIONS "-std=gnu11;-fwrapv;-flax-vector-conversions;-Wno-override-init;-Wno-error=sign-compare"
 +  SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
-+set(HEADERS AM9Codec.h AM9Cadence.h AM9MVC.h AM9Motion.h
++set(HEADERS AM9Align.h AM9Codec.h AM9Cadence.h AM9MVC.h AM9Motion.h
 +            AddonVideoCodec.h
              DVDVideoCodec.h
              DVDVideoCodecFFmpeg.h
@@ -2922,10 +3399,10 @@ index 0000000..e68b298
 +}
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
 new file mode 100644
-index 0000000..bccef9a
+index 0000000..406f044
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/AM9GLES.h
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1060 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include "AM9Rife.h"
@@ -3024,13 +3501,13 @@ index 0000000..bccef9a
 +  // Keep the previous pair resident while the next source is uploaded.
 +  // Alternate reconstruction targets while Kodi samples the previous image.
 +  Tex external[2],trajectory[2];
-+  Pass stabilize,guide,shrink,align,place;
-+  Tex small[3],wide[2],placed[2];
-+  uint64_t smallKeys[3]{};
++  Pass stabilize,guide;
 +  Tex coarse[2];
 +  const FlowHalf* adlaData{};
++  // Nonzero when adlaData holds aligned vectors on this grid for each eye.
++  int gridW{},gridH{};
 +  std::array<std::array<float,3>,2> pan{};
-+  bool aligned{},fieldAligned{},lean{},projectionOnly{},temporal{},stereoRefine{};
++  bool fieldAligned{},lean{},projectionOnly{},temporal{},stereoRefine{};
 +  // Only the synthesized stereo picture is reduced under sustained load.
 +  // Source frames, flow resolution and HDMI timing stay unchanged.
 +  int warpScale{};
@@ -3131,11 +3608,6 @@ index 0000000..bccef9a
 +    for(auto& t:external)t.Clear();
 +    for(auto& t:trajectory)t.Clear();
 +    for(auto& t:coarse)t.Clear();
-+    for(auto& t:small)t.Clear();
-+    for(auto& t:wide)t.Clear();
-+    for(auto& t:placed)t.Clear();
-+    smallKeys[0]=smallKeys[1]=smallKeys[2]=0;
-+    shrink.Clear();align.Clear();place.Clear();
 +    guide.Clear();
 +    stabilize.Clear();
 +    externalExact=reportedAdla=useExternal=fieldAligned=false;used=missed=0;
@@ -3453,7 +3925,7 @@ index 0000000..bccef9a
 +
 + color=vec4(mix(x,y,blend));
 +})",error))return false;
-+    // One eye at a time, with vectors already moved to this phase.
++    // One eye at a time, from vectors aligned on the source pictures.
 +    if(eyes==2 && !compose.Init(R"(
 +uniform sampler2D a,b,flow,av,bv;
 +uniform vec2 size,outputSize;
@@ -3464,7 +3936,10 @@ index 0000000..bccef9a
 +void main(){
 + vec2 uv=gl_FragCoord.xy/outputSize;
 + float n=float(eyes);
-+ vec2 v=textureLod(flow,vec2(uv.x*n-eye,uv.y),0.).xy/size,ua=uv-phase*v,ub=uv+(1.-phase)*v;
++ // The vectors belong to the midpoint: follow them there from this phase.
++ vec2 p=vec2(uv.x*n-eye,uv.y),span=vec2(n,1.)/size;
++ vec2 v=textureLod(flow,p+(.5-phase)*textureLod(flow,p,0.).xy*span,0.).xy/size;
++ vec2 ua=uv-phase*v,ub=uv+(1.-phase)*v;
 + vec2 guard=.5/vec2(textureSize(a,0));
 + vec2 lo=vec2(eye/n,0.)+guard,hi=vec2((eye+1.)/n,1.)-guard;
 + vec2 ca=clamp(ua,lo,hi),cb=clamp(ub,lo,hi);
@@ -3489,172 +3964,6 @@ index 0000000..bccef9a
 +      if(!rifeReady)return false;
 +    }
 +    return true;
-+  }
-+
-+  static bool Fill(const Pass& pass,const Tex& t)
-+  {
-+    return pass.DrawBound(t,0,[&]{
-+      const GLenum stale=GL_COLOR_ATTACHMENT0;
-+      glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER,1,&stale);
-+      glViewport(0,0,t.w,t.h);
-+      glDrawArrays(GL_TRIANGLES,0,3);
-+    });
-+  }
-+
-+  // RIFE barely reports a motion below one pixel of its own input, eleven
-+  // source pixels in stereo. Start from its vectors and align them on the
-+  // source pictures, once per pair and eye, from wide areas to small ones.
-+  bool Align(int i,int j)
-+  {
-+    if(!shrink.id && !shrink.Init(R"(
-+uniform sampler2D a;
-+uniform int eyes;
-+out vec4 result;
-+vec2 px,lo,hi;
-+float tap(vec2 p){return textureLod(a,clamp(p,lo,hi),0.).r;}
-+void main(){
-+ px=1./vec2(textureSize(a,0));
-+ vec2 p=gl_FragCoord.xy*4.*px;
-+ float n=float(eyes),e=floor(p.x*n);
-+ lo=vec2(e/n,0.)+px;hi=vec2((e+1.)/n,1.)-px;
-+ vec2 x=vec2(px.x,0.),y=vec2(0.,px.y);
-+ // Luma and its slope per texel of this quarter-size picture.
-+ result=vec4(.25*(tap(p-x-y)+tap(p+x-y)+tap(p-x+y)+tap(p+x+y)),
-+             .5*(tap(p+4.*x)-tap(p-4.*x)),.5*(tap(p+4.*y)-tap(p-4.*y)),1.);
-+})",error))return false;
-+    if(!align.id && !align.Init(R"(
-+uniform sampler2D a,b,raw,wider;
-+uniform vec2 grid,fit;
-+uniform int eye,eyes,refining,rounds;
-+uniform float spacing,reach;
-+out vec4 result;
-+vec2 p,px,lo,hi,v;
-+float best;
-+const vec2 around[5]=vec2[5](vec2(0),vec2(-1.5,-1.),vec2(1.,-1.5),vec2(-1.,1.5),vec2(1.5,1.));
-+float cost(vec2 d){
-+ float e=0.;
-+ for(int k=0;k<5;k++){
-+   vec2 q=p+around[k]*spacing*px;
-+   e+=min(.15,abs(textureLod(a,clamp(q-.5*d*px,lo,hi),0.).r-textureLod(b,clamp(q+.5*d*px,lo,hi),0.).r));
-+ }
-+ return e*.2;
-+}
-+void consider(vec2 d,float margin){
-+ float e=cost(d)+margin;
-+ if(e<best){best=e;v=d;}
-+}
-+void main(){
-+ vec2 uv=gl_FragCoord.xy/grid;
-+ vec2 dim=vec2(textureSize(a,0)),extent=vec2(textureSize(raw,0)),guard=.5/extent;
-+ px=1./dim;
-+ lo=vec2(float(eye)/float(eyes),0)+.5*px;
-+ hi=vec2(float(eye+1)/float(eyes),1)-.5*px;
-+ p=vec2((uv.x+float(eye))/float(eyes),uv.y);
-+ vec4 f=textureLod(raw,clamp((uv-.5)*fit+.5,guard,1.-guard),0.);
-+ v=f.xy*dim/(fit*vec2(float(eyes),1.)*extent);
-+ best=cost(v);
-+ vec2 neural=v;
-+ if(refining!=0){
-+   // On a contour, a neighbour holds the motion of the right surface.
-+   vec2 next=1./vec2(textureSize(wider,0));
-+   consider(textureLod(wider,uv,0.).xy*.25,-.002);
-+   consider(textureLod(wider,uv-vec2(next.x,0),0.).xy*.25,.002);
-+   consider(textureLod(wider,uv+vec2(next.x,0),0.).xy*.25,.002);
-+   consider(textureLod(wider,uv-vec2(0,next.y),0.).xy*.25,.002);
-+   consider(textureLod(wider,uv+vec2(0,next.y),0.).xy*.25,.002);
-+ }
-+ vec2 start=v;
-+ // Least squares on nine points, half of the motion on each picture.
-+ for(int n=0;n<rounds;n++){
-+   vec3 h=vec3(.0001,0.,.0001);
-+   vec2 r=vec2(0.);
-+   for(int k=0;k<9;k++){
-+     vec2 q=p+vec2(k%3-1,k/3-1)*spacing*px;
-+     vec3 s=textureLod(a,clamp(q-.5*v*px,lo,hi),0.).xyz,t=textureLod(b,clamp(q+.5*v*px,lo,hi),0.).xyz;
-+     float d=s.x-t.x;
-+     vec2 g=.5*(s.yz+t.yz);
-+     float w=1./(1.+200.*d*d);
-+     h+=w*vec3(g.x*g.x,g.x*g.y,g.y*g.y);
-+     r+=w*d*g;
-+   }
-+   vec2 move=vec2(h.z*r.x-h.y*r.y,h.x*r.y-h.y*r.x)/(h.x*h.z-h.y*h.y);
-+   v+=clamp(move,-spacing,spacing);
-+ }
-+ float after=cost(v);
-+ if(after>best+.003){v=start;after=best;}
-+ // The network is wrong by about one of its pixels, not by more. Without a
-+ // match (hidden surface, extreme motion) its smooth vectors tear less than
-+ // cells that each settle on their own.
-+ vec2 drift=v-start;
-+ v=start+drift*min(1.,reach/max(length(drift),.001));
-+ v=mix(v,neural,smoothstep(.03,.08,after));
-+ result=vec4(v*4.,f.z,after);
-+})",error))return false;
-+    for(int k:{i,j})
-+    {
-+      if(smallKeys[k]==keys[k])continue;
-+      auto& t=small[k];
-+      if(t.id && (t.w!=width/4 || t.h!=height/4))t.Clear();
-+      if(!t.id)t.Init(width/4,height/4,GL_RGBA16F);
-+      shrink.Use();
-+      shrink.Bind("a",0,src[k][0]);
-+      glUniform1i(shrink.Loc("eyes"),views);
-+      if(!Fill(shrink,t))return false;
-+      smallKeys[k]=keys[k];
-+    }
-+    struct Level {int cell,rounds;float spacing,reach;};
-+    constexpr Level levels[]={{64,5,4.f,4.f},{24,3,2.f,1.5f},{12,2,1.f,.75f}};
-+    align.Use();
-+    for(int eye=0;eye<views;++eye)
-+      for(int n=0;n<3;++n)
-+      {
-+        const auto& level=levels[n];
-+        auto& t=n==2?trajectory[eye]:wide[n];
-+        const int gw=(width/views+level.cell-1)/level.cell,gh=(height+level.cell-1)/level.cell;
-+        if(t.id && (t.w!=gw || t.h!=gh))t.Clear();
-+        if(!t.id)t.Init(gw,gh,GL_RGBA16F);
-+        align.Bind("a",0,small[i]);
-+        align.Bind("b",1,small[j]);
-+        align.Bind("raw",2,external[eye]);
-+        align.Bind("wider",3,n?wide[n-1]:external[eye]);
-+        glUniform1i(align.Loc("eye"),eye);
-+        glUniform1i(align.Loc("eyes"),views);
-+        glUniform1i(align.Loc("refining"),n);
-+        glUniform1i(align.Loc("rounds"),level.rounds);
-+        glUniform1f(align.Loc("spacing"),level.spacing);
-+        glUniform1f(align.Loc("reach"),level.reach);
-+        glUniform2f(align.Loc("grid"),t.w,t.h);
-+        glUniform2f(align.Loc("fit"),net.fitX,net.fitY);
-+        if(!Fill(align,t))return false;
-+      }
-+    return true;
-+  }
-+
-+  // Move the midpoint vectors to this phase on their own small grid, so the
-+  // full-size pass reads a single vector.
-+  bool Place(int eye,float phase)
-+  {
-+    if(!place.id && !place.Init(R"(
-+uniform sampler2D field;
-+uniform vec2 grid,extent;
-+uniform float phase;
-+out vec4 result;
-+vec2 at(vec2 p){return textureLod(field,p/extent,0.).xy;}
-+void main(){
-+ vec2 p=gl_FragCoord.xy/grid*extent;
-+ vec2 v=at(p+(.5-phase)*at(p));
-+ result=vec4(at(p+(.5-phase)*v),0.,1.);
-+})",error))return false;
-+    auto& t=placed[eye];
-+    const auto& field=trajectory[eye];
-+    if(t.id && (t.w!=field.w || t.h!=field.h))t.Clear();
-+    if(!t.id)t.Init(field.w,field.h,GL_RGBA16F);
-+    place.Use();
-+    place.Bind("field",0,field);
-+    glUniform2f(place.Loc("grid"),t.w,t.h);
-+    glUniform2f(place.Loc("extent"),width/views,height);
-+    glUniform1f(place.Loc("phase"),phase);
-+    return Fill(place,t);
 +  }
 +
 +  // Remove common-mode drift: anchor (1-t)*A+t*B at the output pixel.
@@ -4032,7 +4341,7 @@ index 0000000..bccef9a
 +    {
 +      useExternal=adlaData && !rifeReady && level==1;
 +      externalExact=useExternal && adlaExact;
-+      fieldAligned=useExternal && aligned && eyes==2 && adlaWidth==192 && !adlaExact;
++      fieldAligned=useExternal && gridW>0 && eyes==2 && !adlaExact;
 +      stage=useExternal?"ADLA flow upload":rifeReady?"RIFE inference":"motion search";
 +      if(useExternal)
 +      {
@@ -4043,14 +4352,23 @@ index 0000000..bccef9a
 +        for(int eye=0;eye<eyes;eye++)
 +        {
 +          glActiveTexture(GL_TEXTURE0);
++          if(fieldAligned)
++          {
++            auto& t=trajectory[eye];
++            if(t.id && (t.w!=gridW || t.h!=gridH))t.Clear();
++            if(!t.id)t.Init(gridW,gridH,GL_RGBA16F);
++            glBindTexture(GL_TEXTURE_2D,t.id);
++            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,gridW,gridH,GL_RGBA,GL_HALF_FLOAT,
++                            adlaData+size_t(eye)*gridW*gridH*4);
++            continue;
++          }
 +          if(external[eye].id && external[eye].w!=adlaWidth)external[eye].Clear();
 +          if(!external[eye].id)external[eye].Init(adlaWidth,adlaWidth/2,GL_RGBA16F);
 +          glBindTexture(GL_TEXTURE_2D,external[eye].id);
 +          glTexSubImage2D(GL_TEXTURE_2D,0,0,0,adlaWidth,adlaWidth/2,GL_RGBA,GL_HALF_FLOAT,
 +                          adlaData+eye*adlaWidth*adlaWidth*2);
-+          if(!fieldAligned && !Stabilize(i,j,eye,phase))return false;
++          if(!Stabilize(i,j,eye,phase))return false;
 +        }
-+        if(fieldAligned && !Align(i,j))return false;
 +      }
 +      else if(rifeReady)
 +      {
@@ -4108,9 +4426,6 @@ index 0000000..bccef9a
 +    }
 +    Timings::Scope reconstruction(times,2);
 +    stage="YUV reconstruction";
-+    if(fieldAligned)
-+      for(int eye=0;eye<eyes;++eye)
-+        if(!Place(eye,phase))return false;
 +    auto& warp=fieldAligned?compose:this->warp;
 +    warp.Use();
 +    glUniform1i(warp.Loc("enhanced"),useExternal && eyes==2 && adlaWidth==192 ? 2 :
@@ -4131,13 +4446,10 @@ index 0000000..bccef9a
 +      const int passes=(rifeReady || useExternal)?eyes:1;
 +      const int extent=output[p].w/passes;
 +      if(!warp.DrawBound(output[p],p?output[2].id:0,[&]{
-+        // Every texel is written: do not load the previous picture in tiles.
-+        const GLenum stale[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
-+        glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER,p?2:1,stale);
 +        for(int eye=0;eye<passes;++eye)
 +        {
 +          if(fieldAligned)glUniform1f(warp.Loc("eye"),eye);
-+          warp.Bind("flow",2,fieldAligned?placed[eye]:useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
++          warp.Bind("flow",2,useExternal?trajectory[eye]:rifeReady?net.result[eye]:(Depth()?fine[Depth()-1]:clean));
 +          glViewport(eye*extent,0,extent,output[p].h);
 +          glDrawArrays(GL_TRIANGLES,0,3);
 +        }
@@ -4634,7 +4946,7 @@ index 2df1152..883e841 100644
    // Feature support
    virtual bool SupportsMultiPassRendering() = 0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 92b060b..56bbf31 100644
+index 92b060b..2fda103 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -7,6 +7,10 @@
@@ -4683,7 +4995,7 @@ index 92b060b..56bbf31 100644
 
    // YUV textures
    for (int i = 0; i < NUM_BUFFERS; ++i)
-@@ -1189,7 +1200,290 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1189,7 +1200,287 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    }
 
    // call texture load function
@@ -4719,8 +5031,6 @@ index 92b060b..56bbf31 100644
 +      m_am9->slowWindows=0;
 +      m_am9->lean=true;
 +      m_am9->projectionOnly=true;
-+      m_am9->aligned=clocked && meta.views==2 && meta.useAdla &&
-+                      access("/storage/.config/am9-no-align",F_OK)!=0;
 +      m_am9->stereoRefine=meta.views==2 && !clocked && m_am9->lean &&
 +                           access("/storage/.config/am9-no-stereo-refine",F_OK)!=0;
 +      m_am9->temporal=access("/storage/.config/am9-hd-temporal",F_OK)==0;
@@ -4742,9 +5052,11 @@ index 92b060b..56bbf31 100644
 +    const int aw=meta.adla?meta.adla->width:128;
 +    m_am9->adlaWidth=aw;
 +    if(!endpoint && (aw==128 || aw==192 || aw==256) && !m_am9Fallback && meta.useAdla && meta.adla && meta.adla->ready.load(std::memory_order_acquire) &&
-+       meta.adla->data.size()==size_t(meta.views)*aw*aw*2)
++       meta.adla->data.size()==size_t(meta.views)*(meta.adla->gridW?meta.adla->gridW*meta.adla->gridH*4:aw*aw*2))
 +    {
 +      m_am9->adlaData=meta.adla->data.data();
++      m_am9->gridW=meta.adla->gridW;
++      m_am9->gridH=meta.adla->gridH;
 +      m_am9->pan=meta.adla->pan;
 +    }
 +    auto frame = [](CVideoBuffer* buffer, uint64_t id)
@@ -4802,9 +5114,6 @@ index 92b060b..56bbf31 100644
 +        ok=m_am9->Render(first,frame(meta.future.get(),meta.futureId),
 +                         slot.image.width,slot.image.height,meta.views,quality,synthesis,
 +                         "/usr/share/kodi/am9/flownet.bin",ids);
-+      // Start the reconstruction now. Left queued until the swap, it may wait
-+      // behind the previous flip, with a single refresh left to complete.
-+      if(!repeat)glFlush();
 +      m_am9->filmSource=ok && nativeFilm?first.serial:0;
 +      if(m_am9->filmSource)std::copy_n(ids,3,m_am9->filmIds);
 +      m_am9->adlaData=nullptr;
@@ -4829,7 +5138,7 @@ index 92b060b..56bbf31 100644
 +          if(!g.reportedAdla && g.useExternal)
 +          {
 +            g.reportedAdla=true;
-+            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v4",meta.views,aw,g.externalExact,g.fieldAligned?"aligned-v1":g.stereoRefine && aw==192 && !g.externalExact?"stereo-v1":g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
++            CLog::Log(LOGINFO,"AM9 RIFE ADLA first field rendered views={} width={} exact={} trajectory={} visibility=v4",meta.views,aw,g.externalExact,g.fieldAligned?"aligned-v2":g.stereoRefine && aw==192 && !g.externalExact?"stereo-v1":g.lean?"compact-v4":g.externalExact?"anchored-v2":aw==256?"guided-hd":"midpoint");
 +          }
 +        }
 +        const bool discontinuity=drawId<g.lastId || drawId-g.lastId>30;
@@ -4975,7 +5284,7 @@ index 92b060b..56bbf31 100644
    {
      return false;
    }
-@@ -1201,7 +1495,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -1201,7 +1492,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
    else if (m_renderMethod & RENDER_GLSL)
    {
      UpdateVideoFilter();
@@ -4985,7 +5294,7 @@ index 92b060b..56bbf31 100644
      {
      case RQ_LOW:
      case RQ_SINGLEPASS:
-@@ -1325,7 +1620,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -1325,7 +1617,45 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
      m_tex[i][2][1] = m_tex[i][3][1] = planes[i].rect.y2;
    }
 

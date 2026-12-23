@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <EGL/egl.h>
 #include "AM9GLES.h"
+#include "../DVDCodecs/Video/AM9Align.h"
 #include <iostream>
 #include <cstdio>
 #include <cerrno>
@@ -94,6 +95,26 @@ auto pack=[&](const std::vector<float>& f){
   packed.resize(f.size()/2);
   for(size_t i=0;i<f.size();i+=4*w*w)PackFlow(f.data()+i,packed.data()+i/2,w);
   return packed.data();
+};
+// The codec aligns the packed vectors before the renderer receives them.
+std::vector<FlowHalf> aligned;
+auto refine=[&](const GPU::Frame* frames,int w,int h,const std::vector<float>& f){
+  const FlowHalf* raw=pack(f);
+  const int aw=gpu.adlaWidth;
+  const float ratio=AdlaAspect(w,h,2);
+  gpu.gridW=Aligner::Cells(w/2);
+  gpu.gridH=Aligner::Cells(h);
+  const size_t cells=size_t(gpu.gridW)*gpu.gridH*4;
+  aligned.resize(2*cells);
+  Aligner aligner;
+  for(int eye=0;eye<2;++eye){
+    EyeLuma luma[2];
+    for(int i=0;i<2;++i)
+      luma[i].Build(frames[i].plane[0]+eye*w/2,frames[i].stride[0],w/2,h);
+    aligner.Run(luma[0],luma[1],raw+eye*aw*aw*2,aw,std::min(1.f,ratio),std::min(1.f,1.f/ratio),
+                w/2,h,aligned.data()+eye*cells);
+  }
+  return aligned.data();
 };
 gpu.level=3;
 gpu.adaptive=false;
@@ -368,9 +389,9 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
    if(x>=68 && x<124 && y>=16 && y<80)v[2]=(eye?-1:1)*(x==70?12.f:24.f);
    v[aw*4]=.5f;
  }
- gpu.adlaData=pack(f);
  for(int enabled:{0,1}){
-   gpu.aligned=enabled!=0;
+   if(enabled)gpu.adlaData=refine(frames,w,h,f);
+   else gpu.adlaData=pack(f);
    frames[0].serial+=2;
    frames[1].serial+=2;
    GLuint ids[3]{};
@@ -387,7 +408,7 @@ for(int eyes:{1,2})for(int level=1;level<=maxLevel;level++){
      }
    }
  }
- gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.aligned=false;gpu.Clear();
+ gpu.adlaData=nullptr;gpu.gridW=gpu.gridH=0;gpu.lean=gpu.projectionOnly=false;gpu.Clear();
 }
 // The network reports no motion for a slow pan, below one of its pixels.
 // Recover it on the source pictures, for each eye separately, at every phase.
@@ -413,13 +434,13 @@ for(bool match:{true,false})
    for(int y=0;y<h;++y)for(int x=0;x<w;++x)
      data[i][0][y*w+x]=std::lround(match || !i?picture(x%(w/2),y,x/(w/2),i):texel(y*3+900,x%(w/2)*5));
  }
- gpu.lean=gpu.projectionOnly=gpu.aligned=true;
+ gpu.lean=gpu.projectionOnly=true;
  gpu.adlaWidth=aw;
  std::vector<float> f(2*aw*aw*4);
  for(int eye=0;eye<2;++eye)for(int y=0;y<aw/2;++y)for(int x=0;x<aw;++x)
    f[4*(eye*aw*aw+2*aw*y+aw+x)]=.9f;
  for(float t:{.2f,.4f,.6f,.8f}){
-   gpu.adlaData=t==.2f?pack(f):nullptr;
+   gpu.adlaData=t==.2f?refine(frames,w,h,f):nullptr;
    GLuint ids[3]{};
    assert(gpu.Render(frames[0],frames[1],w,h,2,1,t,argv[1],ids));
    assert(gpu.fieldAligned);
@@ -443,7 +464,7 @@ for(bool match:{true,false})
      assert(error<1.);
    }
  }
- gpu.adlaData=nullptr;gpu.lean=gpu.projectionOnly=gpu.aligned=false;gpu.Clear();
+ gpu.adlaData=nullptr;gpu.gridW=gpu.gridH=0;gpu.lean=gpu.projectionOnly=false;gpu.Clear();
 }
 // A mixed vector on a large displacement should recover its neighbour.
 // At the left border only B has a valid sample, despite A's strong mask.
