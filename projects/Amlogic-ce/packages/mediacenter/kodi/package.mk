@@ -4,14 +4,14 @@
 # Copyright (C) 2022-present Team CoreELEC (https://coreelec.tv)
 
 PKG_NAME="kodi"
-PKG_VERSION="a75f7e73494c4576328f69f35f2bcb8fe2bab7a5"
-PKG_SHA256="a3dde6494a85fcb64bb1c59c1109486ad62765f3e4a133e6438320784ec257ae"
+PKG_VERSION="9e60c343ac1ef8eee78913811e8676de618233a7"
+PKG_SHA256="9912aa8510eb301d28a338b289804ccbc0debc40b18502cfee623ba84672814c"
 PKG_LICENSE="GPL"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/albaintor/xbmc-corelec/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libfmt lirc libfstrcmp flatbuffers:host flatbuffers libudfread spdlog obu_util libdovi"
 PKG_DEPENDS_HOST="toolchain"
-PKG_DEPENDS_UNPACK="edge264mvc am9rife"
+PKG_DEPENDS_UNPACK="edge264mvc"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
@@ -355,9 +355,7 @@ post_make_target() {
 }
 
 post_makeinstall_target() {
-  # network and licenses for motion interpolation
-  install -Dm0644 "$(get_build_dir am9rife)/flownet.bin" "${INSTALL}/usr/share/kodi/am9/flownet.bin"
-  install -Dm0644 "$(get_build_dir am9rife)/LICENSE" "${INSTALL}/usr/share/licenses/am9rife/LICENSE"
+  # Optional MVC software decoder license
   install -Dm0644 "$(get_build_dir edge264mvc)/LICENSE_BSD.txt" "${INSTALL}/usr/share/licenses/edge264mvc/LICENSE_BSD.txt"
 
   mkdir -p ${INSTALL}/.noinstall
