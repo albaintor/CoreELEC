@@ -2,6 +2,9 @@
 
 CoreELEC is a 'Just enough OS' Linux distribution for running the award-winning [Kodi](https://kodi.tv) software on popular low-cost hardware. CoreELEC is a minor fork of [LibreELEC](https://libreelec.tv), it's built by the community for the community. [CoreELEC website](http://coreelec.org).
 
+This branch is a fork which brings native MEMC : motion estimation & motion compensation, also known as image interpolation. It transforms 24FPS videos into 60FPS smooth videos in **realtime** using the most advanced interpolation engine RIFE.
+
+
 **Documentation**
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — how to report issues and submit pull requests
