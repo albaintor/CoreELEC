@@ -26,3 +26,12 @@ maintained in this branch.
 This recipe is only for integration tests; production support should require
 only the ADLA driver and generic GE2D capture changes from CoreELEC, not any
 AM9 extension-specific package.
+
+## Follow a new CoreELEC version
+
+`tools/am9/update.sh` rebases this branch on CoreELEC and its Kodi branch on the
+Kodi version that CoreELEC selects, then pins Kodi and the last add-on commit.
+Without option it stays local, `--push` publishes both branches. After a change
+in Kodi or in the add-on alone, `--pin` updates the pins.
+
+The previous branches remain available as `backup/<branch>`.
