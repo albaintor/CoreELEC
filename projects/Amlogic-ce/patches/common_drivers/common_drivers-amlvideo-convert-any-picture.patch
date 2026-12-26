@@ -1,0 +1,489 @@
+From 6f44e303497aa789485a25d2b02d3cdc035e0360 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 14:48:01 +0100
+Subject: [PATCH] amlvideo: convert any dequeued picture to a DMA-BUF on
+ request
+
+The capture only takes uncompressed 8 bit pictures up to 1080p, for every
+picture once it is enabled. Add an ioctl that converts one dequeued
+picture when it is asked for: compressed, 10 bit and 4K ones with VICP to
+NV12 or P010, the others with GE2D to planar YUV 420 as before. A picture
+that is not asked for goes to the video layer unchanged.
+
+HDR pictures are not converted to SDR. The buffers are only reused once
+they are released, so that the GPU can keep them imported.
+
+VICP writes Cr first unless told otherwise, which nobody did. Let its
+callers ask for Cb first.
+---
+ drivers/media/common/vicp/vicp_process.c      |   3 +-
+ .../video_processor/video_dev/am9_capture.h   |   3 +-
+ .../video_processor/video_dev/am9_picture.h   | 347 ++++++++++++++++++
+ .../video_processor/video_dev/amlvideo.c      |  13 +
+ .../video_processor/video_dev/amlvideo.h      |   1 +
+ include/linux/amlogic/media/vicp/vicp.h       |   3 +-
+ 6 files changed, 367 insertions(+), 3 deletions(-)
+ create mode 100644 drivers/media/video_processor/video_dev/am9_picture.h
+
+diff --git a/drivers/media/common/vicp/vicp_process.c b/drivers/media/common/vicp/vicp_process.c
+index f5a92a9..f1431a7 100644
+--- a/drivers/media/common/vicp/vicp_process.c
++++ b/drivers/media/common/vicp/vicp_process.c
+@@ -1524,7 +1524,8 @@ void set_vid_cmpr_wmif(struct vid_cmpr_mif_s *wr_mif, int wrmif_en)
+ 	wrmif_control.rgb_mode = rgb_mode;
+ 	wrmif_control.h_conv = 0;
+ 	wrmif_control.v_conv = 0;
+-	wrmif_control.swap_cbcr = 0;//wr_mif->swap_cbcr;/*1 NV12, 0 NV21*/
++	/* 1 NV12, 0 NV21, which the callers that ask for 1 expect */
++	wrmif_control.swap_cbcr = wr_mif->swap_cbcr == VICP_OUTPUT_CB_FIRST;
+ 	wrmif_control.urgent = 0;
+ 	wrmif_control.word_limit = 4;
+ 	wrmif_control.data_ext_ena = 0;
+diff --git a/drivers/media/video_processor/video_dev/am9_capture.h b/drivers/media/video_processor/video_dev/am9_capture.h
+index 5eb4fa0..80b14ed 100644
+--- a/drivers/media/video_processor/video_dev/am9_capture.h
++++ b/drivers/media/video_processor/video_dev/am9_capture.h
+@@ -44,6 +44,7 @@ struct am9_capture {
+ 	u32 index, width, height, views;
+ 	int status;
+ 	bool swap, planar_failed;
++	u32 align;	/* of the pitch, 16 when 0 */
+ };
+ 
+ static void am9_free(struct am9_capture *a)
+@@ -173,7 +174,7 @@ static int am9_blit_mode(struct am9_capture *a, struct vframe_s *vf, int eye, bo
+ 	for (i = 0; i < 3; ++i) {
+ 		u32 width = i ? w / 2 : w;
+ 		u32 height = i ? h / 2 : h;
+-		u32 stride = ALIGN(w * a->views, 16) >> (i != 0);
++		u32 stride = ALIGN(w * a->views, a->align ? a->align : 16) >> (i != 0);
+ 
+ 		/* MVC uses three independent 8-bit decoder canvases. Copy each
+ 		 * as a single channel, retaining the hardware tile layout.
+diff --git a/drivers/media/video_processor/video_dev/am9_picture.h b/drivers/media/video_processor/video_dev/am9_picture.h
+new file mode 100644
+index 0000000..17aa8c3
+--- /dev/null
++++ b/drivers/media/video_processor/video_dev/am9_picture.h
+@@ -0,0 +1,347 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included only by amlvideo.c, after am9_capture.h.
++ *
++ * Convert one dequeued picture to a linear DMA-BUF when it is asked for, whatever its size, depth
++ * and compression. Without a request nothing is converted, and the video layer still gets the
++ * picture unless it is queued back as done.
++ */
++#include <drm/drm_fourcc.h>
++#include <linux/vmalloc.h>
++#include <linux/amlogic/media/vicp/vicp.h>
++
++struct am9_picture {
++	__u32 index;		/* in: of the dequeued buffer */
++	__u32 flags;		/* in: AM9_PICTURE_* */
++	__s32 fd;
++	__u32 format;		/* DRM_FORMAT_YUV420, NV12 or P010 */
++	__u32 width, height;	/* the views of a 3D picture are side by side */
++	__u32 pitch[3], offset[3];
++	__u64 id;		/* the buffer is reused once released with it */
++};
++
++#define AM9_PICTURE_RIGHT_FIRST 1
++#define AM9_PICTURE_8_BIT 2	/* NV12 instead of P010 */
++#define AM9_PICTURE_GET _IOWR('A', 0xe5, struct am9_picture)
++#define AM9_PICTURE_RELEASE _IOW('A', 0xe6, __u64)
++
++/* The converter can write Cb or Cr first, which its driver never used. Diagnostic only. */
++static bool am9_cb_first = true;
++module_param_named(am9_cb_first, am9_cb_first, bool, 0644);
++
++struct am9_picture_slot {
++	struct dma_buf *buf;
++	struct dma_buf_attachment *attachment;
++	struct sg_table *sgt;
++	u64 id;			/* 0 when it can be reused */
++};
++
++struct am9_pictures {
++	struct dma_heap *heap;
++	struct am9_picture_slot slots[12];
++	bool full;
++	struct am9_capture ge2d;
++	struct vframe_s vf;
++	struct vicp_data_config_s vicp;
++};
++
++static atomic64_t am9_picture_id = ATOMIC64_INIT(0);
++
++static void am9_picture_slot_free(struct am9_picture_slot *s)
++{
++	if (!s->buf)
++		return;
++	if (s->sgt)
++		dma_buf_unmap_attachment(s->attachment, s->sgt, DMA_FROM_DEVICE);
++	if (s->attachment)
++		dma_buf_detach(s->buf, s->attachment);
++	/* What userspace still holds keeps the memory */
++	dma_buf_put(s->buf);
++	memset(s, 0, sizeof(*s));
++}
++
++static void am9_pictures_free(struct am9_pictures *p)
++{
++	int i;
++
++	if (!p)
++		return;
++	for (i = 0; i < ARRAY_SIZE(p->slots); i++)
++		am9_picture_slot_free(&p->slots[i]);
++	if (p->ge2d.ctx)
++		destroy_ge2d_work_queue(p->ge2d.ctx);
++	for (i = 0; i < ARRAY_SIZE(p->ge2d.canvas); i++)
++		if (p->ge2d.canvas[i] > 0)
++			canvas_pool_map_free_canvas(p->ge2d.canvas[i]);
++	if (p->heap)
++		dma_heap_put(p->heap);
++	vfree(p);
++}
++
++static struct am9_pictures *am9_pictures_create(void)
++{
++	struct am9_pictures *p = vzalloc(sizeof(*p));
++	int i;
++
++	if (!p)
++		return NULL;
++	p->heap = dma_heap_find("heap-cached-codecmm");
++	p->ge2d.ctx = create_ge2d_work_queue();
++	if (IS_ERR_OR_NULL(p->ge2d.ctx))
++		p->ge2d.ctx = NULL;
++	for (i = 0; i < ARRAY_SIZE(p->ge2d.canvas); i++)
++		p->ge2d.canvas[i] = canvas_pool_map_alloc_canvas("am9picture");
++	for (i = 0; i < ARRAY_SIZE(p->ge2d.canvas); i++)
++		if (p->ge2d.canvas[i] <= 0 || p->ge2d.canvas[i] > 255)
++			break;
++	if (!p->heap || !p->ge2d.ctx || i < ARRAY_SIZE(p->ge2d.canvas)) {
++		am9_pictures_free(p);
++		return NULL;
++	}
++	return p;
++}
++
++static int am9_picture_slot_alloc(struct am9_pictures *p, struct am9_picture_slot *s, size_t size)
++{
++	s->buf = dma_heap_buffer_alloc(p->heap, size, O_RDWR | O_CLOEXEC, 0);
++	if (IS_ERR_OR_NULL(s->buf)) {
++		s->buf = NULL;
++		return -ENOMEM;
++	}
++	s->attachment = dma_buf_attach(s->buf, dma_heap_get_dev(p->heap));
++	if (IS_ERR_OR_NULL(s->attachment)) {
++		s->attachment = NULL;
++		goto fail;
++	}
++	/* It stays mapped: only a reader pays for cache maintenance, with DMA_BUF_IOCTL_SYNC */
++	s->sgt = dma_buf_map_attachment(s->attachment, DMA_FROM_DEVICE);
++	if (IS_ERR_OR_NULL(s->sgt)) {
++		s->sgt = NULL;
++		goto fail;
++	}
++	if (s->sgt->nents == 1 && sg_dma_address(s->sgt->sgl) == sg_phys(s->sgt->sgl))
++		return 0;
++fail:
++	am9_picture_slot_free(s);
++	return -EIO;
++}
++
++static struct am9_picture_slot *am9_picture_slot_get(struct am9_pictures *p, size_t size)
++{
++	struct am9_picture_slot *s, *empty = NULL, *other = NULL;
++	int i, ret;
++
++	size = PAGE_ALIGN(size);
++	for (i = 0; i < ARRAY_SIZE(p->slots); i++) {
++		s = &p->slots[i];
++		if (!s->buf)
++			empty = empty ? empty : s;
++		else if (smp_load_acquire(&s->id))
++			continue;
++		else if (s->buf->size == size)
++			return s;
++		else
++			other = other ? other : s;
++	}
++	if (other) {
++		am9_picture_slot_free(other);
++		p->full = false;
++		empty = other;
++	}
++	if (!empty || p->full)
++		return ERR_PTR(-EAGAIN);
++
++	ret = am9_picture_slot_alloc(p, empty, size);
++	if (!ret)
++		return empty;
++	/* Make do with the buffers there are */
++	for (i = 0; i < ARRAY_SIZE(p->slots); i++)
++		if (p->slots[i].buf)
++			p->full = true;
++	return ERR_PTR(p->full ? -EAGAIN : ret);
++}
++
++/* The compressed pictures, of 8 or 10 bit, and the large ones */
++static int am9_picture_vicp(struct am9_pictures *p, struct vframe_s *src, struct am9_picture *pic,
++			    unsigned long phys)
++{
++#ifdef CONFIG_AMLOGIC_MEDIA_VICP
++	struct vicp_data_config_s *c = &p->vicp;
++	struct vframe_s *vf = &p->vf;
++	bool deep = pic->format == DRM_FORMAT_P010;
++	int i;
++
++	/* A copy: the driver would convert HDR, and mark the film grain as used */
++	*vf = *src;
++	vf->src_fmt.sei_magic_code = 0;
++	if (!(vf->type & VIDTYPE_COMPRESS) && vf->canvas0Addr != U32_MAX) {
++		for (i = 0; i < 2; i++) {
++			struct canvas_s plane = {};
++
++			canvas_read((vf->canvas0Addr >> (8 * i)) & 255, &plane);
++			if (!plane.addr)
++				return -EINVAL;
++			vf->canvas0_config[i].phy_addr = plane.addr;
++			vf->canvas0_config[i].width = plane.width;
++			vf->canvas0_config[i].height = plane.height;
++			vf->canvas0_config[i].block_mode = plane.blkmode;
++			vf->canvas0_config[i].endian = plane.endian;
++		}
++		vf->canvas0Addr = U32_MAX;
++	}
++
++	memset(c, 0, sizeof(*c));
++	c->input_data.is_vframe = true;
++	c->input_data.data_vf = vf;
++	c->output_data.mif_out_en = 1;
++	c->output_data.mif_color_fmt = VICP_COLOR_FORMAT_YUV420;
++	c->output_data.mif_color_dep = deep ? 10 : 8;
++	c->output_data.endian = 1;
++	c->output_data.need_swap_cbcr = am9_cb_first ? VICP_OUTPUT_CB_FIRST : 0;
++	c->output_data.out_sig_fmt = VFRAME_SIGNAL_FMT_SDR;
++	c->output_data.phy_addr[0] = phys;
++	/* The driver counts packed 10 bit samples but writes P010. This size gives the pitch
++	 * and, multiplied, the offset of the chroma plane.
++	 */
++	c->output_data.width = deep ? pic->pitch[0] / 5 * 4 : pic->pitch[0];
++	c->output_data.height = pic->offset[1] / c->output_data.width;
++	c->output_data.stride[0] = pic->pitch[0];
++	c->data_option.output_axis.width = pic->width;
++	c->data_option.output_axis.height = pic->height;
++	c->data_option.input_source_count = 1;
++	return vicp_process(c);
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
++/* The others, as three planes, with both views of an MVC pair */
++static int am9_picture_ge2d(struct am9_pictures *p, struct vframe_s *vf, struct am9_picture *pic,
++			    unsigned long phys)
++{
++	struct am9_capture *a = &p->ge2d;
++	int ret;
++
++	a->views = vf->type & VIDTYPE_MVC ? 2 : 1;
++	a->width = vf->width;
++	a->height = vf->height;
++	a->align = 128;
++	a->target = phys;
++	a->swap = pic->flags & AM9_PICTURE_RIGHT_FIRST;
++	ret = am9_blit(a, vf, 0);
++	if (!ret && a->views == 2)
++		ret = am9_blit(a, vf, 1);
++	return ret;
++}
++
++static int am9_picture_convert(struct am9_pictures *p, struct vframe_s *vf,
++			       struct am9_picture *pic, struct am9_picture_slot **slot)
++{
++	bool compressed = vf->type & VIDTYPE_COMPRESS;
++	bool deep = (vf->bitdepth & BITDEPTH_YMASK) && !(pic->flags & AM9_PICTURE_8_BIT);
++	bool mvc = vf->type & VIDTYPE_MVC;
++	bool planar = !compressed && (mvc || (vf->width <= 1920 && vf->height <= 1088));
++	unsigned int width = compressed ? vf->compWidth : vf->width;
++	unsigned int height = compressed ? vf->compHeight : vf->height;
++	size_t size;
++	int ret;
++
++	if (vf->mem_sec || (vf->flag & VFRAME_FLAG_VIDEO_SECURE))
++		return -EPERM;
++	if (vf->type & (VIDTYPE_INTERLACE | VIDTYPE_VIU_422 | VIDTYPE_VIU_444 | VIDTYPE_RGB_444))
++		return -EOPNOTSUPP;
++	if ((compressed && mvc) || (planar && (vf->bitdepth & BITDEPTH_YMASK)))
++		return -EOPNOTSUPP;
++	if (width < 32 || height < 32 || ((width | height) & 1) || width > 4096 || height > 2304)
++		return -ERANGE;
++
++	pic->width = mvc ? 2 * width : width;
++	pic->height = height;
++	memset(pic->pitch, 0, sizeof(pic->pitch));
++	memset(pic->offset, 0, sizeof(pic->offset));
++	if (planar) {
++		pic->format = DRM_FORMAT_YUV420;
++		pic->pitch[0] = ALIGN(pic->width, 128);
++		pic->pitch[1] = pic->pitch[0] / 2;
++		pic->pitch[2] = pic->pitch[0] / 2;
++		pic->offset[1] = pic->pitch[0] * height;
++		pic->offset[2] = pic->offset[1] + pic->pitch[1] * (height / 2);
++	} else {
++		unsigned int row = deep ? 320 : 64;
++
++		pic->format = deep ? DRM_FORMAT_P010 : DRM_FORMAT_NV12;
++		pic->pitch[0] = roundup(deep ? 2 * width : width, row);
++		pic->pitch[1] = pic->pitch[0];
++		/* A multiple of the width given to the driver, see am9_picture_vicp() */
++		pic->offset[1] = pic->pitch[0] * (deep ? ALIGN(height, 4) : height);
++	}
++	size = pic->offset[1] + pic->pitch[0] * (height / 2);
++
++	*slot = am9_picture_slot_get(p, size);
++	if (IS_ERR(*slot))
++		return PTR_ERR(*slot);
++	ret = planar ? am9_picture_ge2d(p, vf, pic, sg_phys((*slot)->sgt->sgl)) :
++		       am9_picture_vicp(p, vf, pic, sg_phys((*slot)->sgt->sgl));
++	if (ret)
++		pr_warn_ratelimited("am9: conversion failed (%d) type %x %ux%u\n", ret, vf->type,
++				    width, height);
++	return ret;
++}
++
++static int am9_picture_get(struct vivi_fh *fh, void __user *arg)
++{
++	struct vivi_dev *dev = fh->dev;
++	struct am9_picture_slot *slot = NULL;
++	struct am9_picture pic;
++	struct vframe_s *vf = NULL;
++	int i, ret;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (copy_from_user(&pic, arg, sizeof(pic)))
++		return -EFAULT;
++	if (!fh->am9_pictures)
++		smp_store_release(&fh->am9_pictures, am9_pictures_create());
++	if (!fh->am9_pictures)
++		return -ENOMEM;
++
++	/* Held against the decoder going away */
++	mutex_lock(&dev->vf_mutex);
++	for (i = dev->q_omx.rp; i != dev->q_omx.wp && !vf; i = (i + 1) % dev->q_omx.size)
++		if (dev->q_omx.pool[i] && (u32)dev->q_omx.pool[i]->pts_us64 == pic.index)
++			vf = dev->q_omx.pool[i];
++	ret = vf ? am9_picture_convert(fh->am9_pictures, vf, &pic, &slot) : -ESTALE;
++	mutex_unlock(&dev->vf_mutex);
++	if (ret)
++		return ret;
++
++	pic.fd = get_unused_fd_flags(O_CLOEXEC);
++	if (pic.fd < 0)
++		return pic.fd;
++	pic.id = atomic64_inc_return(&am9_picture_id);
++	if (copy_to_user(arg, &pic, sizeof(pic))) {
++		put_unused_fd(pic.fd);
++		return -EFAULT;
++	}
++	slot->id = pic.id;
++	get_dma_buf(slot->buf);
++	fd_install(pic.fd, slot->buf->file);
++	return 0;
++}
++
++/* Without a lock: the caller may be drawing, and must not wait for a conversion */
++static int am9_picture_release(struct vivi_fh *fh, void __user *arg)
++{
++	struct am9_pictures *p = smp_load_acquire(&fh->am9_pictures);
++	__u64 id;
++	int i;
++
++	if (copy_from_user(&id, arg, sizeof(id)))
++		return -EFAULT;
++	for (i = 0; p && id && i < ARRAY_SIZE(p->slots); i++) {
++		if (READ_ONCE(p->slots[i].id) == id) {
++			smp_store_release(&p->slots[i].id, 0);
++			return 0;
++		}
++	}
++	return -ENOENT;
++}
+diff --git a/drivers/media/video_processor/video_dev/amlvideo.c b/drivers/media/video_processor/video_dev/amlvideo.c
+index e7c8367..d399ce0 100644
+--- a/drivers/media/video_processor/video_dev/amlvideo.c
++++ b/drivers/media/video_processor/video_dev/amlvideo.c
+@@ -41,6 +41,7 @@
+ #include "../utils/vfp.h"
+ #include "amlvideo.h"
+ #include "am9_capture.h"
++#include "am9_picture.h"
+ 
+ #define AVMLVIDEO_MODULE_NAME "amlvideo"
+ #define KERNEL_ATRACE_TAG KERNEL_ATRACE_TAG_AMLVIDEO
+@@ -836,6 +837,17 @@ static long amlvideo_ioctl(struct file *file, unsigned int cmd, unsigned long ar
+       mutex_unlock(&fh->am9_lock);
+       return ret;
+     }
++    case AM9_PICTURE_GET: {
++      int ret;
++
++      mutex_lock(&fh->am9_lock);
++      ret = am9_picture_get(fh, (void __user *)arg);
++      mutex_unlock(&fh->am9_lock);
++      return ret;
++    }
++    case AM9_PICTURE_RELEASE:
++      return am9_picture_release(fh, (void __user *)arg);
++
+     case AMLVIDEO_IOC_GET_VFQ:
+       return put_user(vfq_level(&dev->q_omx), (int __user *)arg);
+ 
+@@ -852,6 +864,7 @@ static int amlvideo_close(struct file *file)
+ 	videobuf_stop(&fh->vb_vidq);
+ 	videobuf_mmap_free(&fh->vb_vidq);
+ 	am9_free(fh->am9);
++	am9_pictures_free(fh->am9_pictures);
+ 	kfree(fh);
+ 	dev->index = 8;
+ /* if (dev->res) { */
+diff --git a/drivers/media/video_processor/video_dev/amlvideo.h b/drivers/media/video_processor/video_dev/amlvideo.h
+index c85ebfa..226f5eb 100644
+--- a/drivers/media/video_processor/video_dev/amlvideo.h
++++ b/drivers/media/video_processor/video_dev/amlvideo.h
+@@ -87,6 +87,7 @@ struct vivi_dev {
+ 
+ struct vivi_fh {
+ 	struct am9_capture *am9;
++	struct am9_pictures *am9_pictures;
+ 	struct mutex am9_lock;
+ 	struct vivi_dev *dev;
+ 
+diff --git a/include/linux/amlogic/media/vicp/vicp.h b/include/linux/amlogic/media/vicp/vicp.h
+index 434ebb3..83ad2a2 100644
+--- a/include/linux/amlogic/media/vicp/vicp.h
++++ b/include/linux/amlogic/media/vicp/vicp.h
+@@ -22,6 +22,7 @@
+ #define RDMA_CMD_BUF_LEN	1024
+ #define RDMA_LOAD_BUF_LEN	(1024 * 7)
+ #define MAX_INPUTSOURCE_COUNT	9
++#define VICP_OUTPUT_CB_FIRST	2
+ 
+ #define VICP_IOC_MAGIC		'V'
+ #define VICP_PROCESS		_IOW(VICP_IOC_MAGIC, 0x00, struct vicp_data_info_s)
+@@ -134,7 +135,7 @@ struct output_data_param_s {
+ 	u32 width;
+ 	u32 height;
+ 	u32 endian;
+-	u32 need_swap_cbcr;
++	u32 need_swap_cbcr; /* VICP_OUTPUT_CB_FIRST for NV12, else NV21 */
+ 	u32 fbc_out_en;
+ 	enum vicp_color_format_e fbc_color_fmt;
+ 	u32 fbc_color_dep;
+-- 
+2.43.0
+

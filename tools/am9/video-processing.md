@@ -1,31 +1,53 @@
-# Independent AM9 MEMC extension test build (ABI 3)
+# Video processor add-ons on the AM9
 
-The test image contains the Kodi ABI 3 host, Amlogic GE2D/DMA-BUF capture and
-ADLA kernel driver, but no MEMC engine, ADLA inference runtime or RIFE models.
-The previous ABI 2 image and extension remain separate for A/B comparisons.
+This image runs the video processor interface proposed to Kodi in
+[xbmc/xbmc#31680](https://github.com/xbmc/xbmc/pull/31680). What the AM9 needs
+on top of CoreELEC is small and does not depend on an add-on:
+
+- Kodi: the commits of that pull request, and one that gives it the pictures
+  of the Amlogic decoder.
+- Kernel: an ioctl of `amlvideo` that converts a decoded picture to a DMA-BUF,
+  with VICP or GE2D, and the ADLA driver for the neural engine.
+
+Everything else is in the add-ons, which are built and installed separately.
+The branch `am9-video-processing-test-lean` has the previous interface (ABI 3),
+with MVC. Both can be kept and updated side by side.
 
 ```sh
 export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
 make image
 ./scripts/build_mt am9-video-processing
-find build.* -name 'video.processing.am9-0.2.1-linux-aarch64.zip'
+find build.* -name '*-linux-aarch64.zip'
 ```
 
-The test-only extension recipe fetches its own hash-verified GPU, ADLA and
-edge264 inputs. The ZIP is not installed into the image. Install it through
-Kodi's Add-ons > Install from zip file, open the AM9 add-on Configure dialog
-and select 2D/3D quality and cadence. If multiple processors are enabled,
-select the AM9 processor in Settings > Player > Videos. Reopen playback.
+This makes two ZIP files, to install from Kodi with Add-ons > Install from zip
+file:
 
-The system-runtime override `/storage/.config/am9-system-adla` must be absent
-for the bundled SDK on this clean image. The NPU kernel driver remains the
-same. Do not redistribute a test ZIP containing the vendor runtime before
-rights are clarified. The SDK and model files are local test inputs, not
-maintained in this branch.
+- `video.processing.am9`: motion interpolation of 2D video, 8 bit up to 1080p.
+- `videoprocessor.test`: copy, blended interpolation, upscaling and tone
+  mapping of any format, to see whether the pictures arrive.
 
-This recipe is only for integration tests; production support should require
-only the ADLA driver and generic GE2D capture changes from CoreELEC, not any
-AM9 extension-specific package.
+Then select one in Settings > Player > Videos > Video processing, and the
+quality in the settings of the add-on. Do not redistribute the first ZIP: it
+contains the vendor runtime of the neural engine.
+
+## What reaches an add-on
+
+| Video | Format | Converted by |
+|---|---|---|
+| 8 bit up to 1080p, H.264, HEVC, MPEG-2, VC-1 | three planes, 8 bit | GE2D |
+| 10 bit, HDR10, HLG, larger than 1080p, VP9, AV1 | NV12 or P010 | VICP |
+| interlaced, MVC and MV-HEVC, Dolby Vision, protected | not given, shown as usual | |
+
+A stream that an add-on refuses is shown by the video layer as usual. The same
+goes for streams that the video layer converts, from SDR to HDR for example.
+
+The output of an add-on is drawn on the graphics layer: it has the size of the
+interface of Kodi, 1080p unless the interface is set to 4K, and HDR is mapped
+to SDR.
+
+If red and blue are swapped with 10 bit or 4K video:
+`echo 0 > /sys/module/aml_media/parameters/am9_cb_first`
 
 ## Follow a new CoreELEC version
 

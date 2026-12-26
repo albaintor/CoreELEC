@@ -12,10 +12,10 @@ CE_URL="${CE_URL:-https://github.com/CoreELEC/CoreELEC.git}"
 CE_BRANCH="${CE_BRANCH:-coreelec-22}"
 KODI_UP_URL="${KODI_UP_URL:-https://github.com/CoreELEC/xbmc.git}"
 KODI_URL="${KODI_URL:-https://github.com/albaintor/xbmc-corelec.git}"
-KODI_BRANCH="${KODI_BRANCH:-am9-video-processing-api-lean}"
+KODI_BRANCH="${KODI_BRANCH:-am9-video-processor}"
 KODI_ARCHIVE="${KODI_ARCHIVE:-https://github.com/albaintor/xbmc-corelec/archive}"
 ADDON_URL="${ADDON_URL:-https://github.com/albaintor/kodi-video-processing-am9.git}"
-ADDON_BRANCH="${ADDON_BRANCH:-api3-lean}"
+ADDON_BRANCH="${ADDON_BRANCH:-kodi-api}"
 ADDON_ARCHIVE="${ADDON_ARCHIVE:-https://github.com/albaintor/kodi-video-processing-am9/archive}"
 
 die() { echo "error: $*" >&2; exit 1; }
