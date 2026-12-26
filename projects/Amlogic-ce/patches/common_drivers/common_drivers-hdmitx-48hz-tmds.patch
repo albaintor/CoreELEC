@@ -1,0 +1,30 @@
+--- a/drivers/media/vout/hdmitx_common/hdmitx_check_valid.c
++++ b/drivers/media/vout/hdmitx_common/hdmitx_check_valid.c
+@@ -331,9 +331,13 @@
+ 	}
+ 	calc_tmds_clk = para->tmds_clk / 1000;
+ 
+-	/* more > 4k60 must use frl mode */
++	/*
++	 * more > 4k60 must use frl mode. The 48Hz CTA timings are ordinary TMDS
++	 * timings with a longer blanking: only prefer FRL when the SoC has it.
++	 */
+ 	if (para->timing.h_active > 4096 || para->timing.v_active > 2160 ||
+-	    para->timing.v_freq == 48000 || calc_tmds_clk > 594 ||
++	    (para->timing.v_freq == 48000 &&
++	     hdmi_tx_cap->tx_max_frl_rate != FRL_NONE) || calc_tmds_clk > 594 ||
+ 	    para->timing.pixel_freq / 1000 > 600)
+ 		must_frl_flag = true;
+ 
+--- a/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
++++ b/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
+@@ -681,6 +681,9 @@
+ 	/* check current tx para with FRL mode */
+ 	para->frl_rate = hdmitx_select_frl_rate(&para->dsc_en, dsc_policy,
+ 		para->timing.vic, para->cs, para->cd);
++	/* 48Hz selects FRL by default, keep TMDS on a SoC without FRL */
++	if (tx_max_frl_rate == FRL_NONE && para->timing.v_freq == 48000)
++		para->frl_rate = FRL_NONE;
+ 
+ 	return 0;
+ }
