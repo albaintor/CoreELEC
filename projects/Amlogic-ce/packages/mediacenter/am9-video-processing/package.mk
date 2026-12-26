@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 PKG_NAME="am9-video-processing"
-PKG_VERSION="ad9fb16ab502c5a9d1d0a2d495395817db456522"
-PKG_SHA256="6e64e2579cf26eef4ef858c6a571e1a38bb037af8724dc93a1ed78a1905ab98f"
+PKG_VERSION="a9bc58e82f7ce825790067e7a0b19dd519869966"
+PKG_SHA256="d9031c7eda3576e076924a82d4773a313ce024fbe8ae500219f4ffa3da69943d"
 PKG_ARCH="aarch64"
 PKG_LICENSE="GPL-2.0-or-later AND GPL-2.0-only"
 PKG_SITE="https://github.com/albaintor/kodi-video-processing-am9"
 PKG_URL="${PKG_SITE}/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain libfmt opengl-meson"
 PKG_TOOLCHAIN="cmake"
+PKG_BUILD_FLAGS="+speed"
 PKG_LONGDESC="Independent AM9 video processor ZIP for the experimental Kodi API"
 
 pre_configure_target() {

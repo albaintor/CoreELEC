@@ -8,7 +8,7 @@ The previous ABI 2 image and extension remain separate for A/B comparisons.
 export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
 make image
 ./scripts/build_mt am9-video-processing
-find build.* -name 'video.processing.am9-0.2.0-linux-aarch64.zip'
+find build.* -name 'video.processing.am9-0.2.1-linux-aarch64.zip'
 ```
 
 The test-only extension recipe fetches its own hash-verified GPU, ADLA and
