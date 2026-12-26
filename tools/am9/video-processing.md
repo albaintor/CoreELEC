@@ -10,6 +10,12 @@ on top of CoreELEC is small and does not depend on an add-on:
 - Kernel: an ioctl of `amlvideo` that converts a decoded picture to a DMA-BUF,
   with VICP or GE2D, and the ADLA driver for the neural engine.
 
+The version-specific patches in the two package recipes bring the verified
+archives to xbmc-corelec 9914021cc0532cf86dc2b2c2071890da91238856 and
+kodi-video-processing-am9 250cb75cc1821abb8e4d2c1c8975919c3e3df87c.
+They apply only to the original archive versions. A later update with
+`tools/am9/update.sh --pin` selects new archives and bypasses those patches.
+
 Everything else is in the add-ons, which are built and installed separately.
 The branch `am9-video-processing-test-lean` has the previous interface (ABI 3)
 with the same features. Both can be kept and updated side by side.
@@ -25,7 +31,8 @@ This makes two ZIP files, to install from Kodi with Add-ons > Install from zip
 file:
 
 - `video.processing.am9`: motion interpolation of 2D, side by side, top and
-  bottom and MVC video, 8 bit up to 1080p for each view.
+  bottom and MVC video, 8-bit SDR from 23 through 30 fps inclusive, up to 1080p per view.
+  PQ and HLG are excluded even when converted to 8 bits.
 - `videoprocessor.test`: copy, blended interpolation, upscaling and tone
   mapping of any format, to see whether the pictures arrive.
 
@@ -51,7 +58,8 @@ An add-on gets MVC as side by side 3D, which is also how it is sent to the
 display. Without an add-on for it, MVC is shown with frame packing as usual.
 
 8 bit SDR video up to 1080p goes on in software when the hardware refuses it,
-stays silent for three seconds, stops, or when its pictures cannot be
+stays silent for three seconds with enough input at normal speed (including
+after a seek or a previous picture), fails, or when its pictures cannot be
 converted: MVC with both views by the decoder of the add-on, other video by
 FFmpeg. The log says why (`going on in software`).
 
@@ -65,9 +73,30 @@ Twice the rate of a film needs a 48 Hz mode of the display, refresh rate
 adjustment, and the mode in the whitelist if there is one. The largest mode is
 preferred. Otherwise the add-on uses 60 Hz and says so.
 
-The output of an add-on is drawn on the graphics layer: it has the size of the
-interface of Kodi, 1080p unless the interface is set to 4K, and HDR is mapped
-to SDR.
+The graphics layer follows the GUI size, with one exception. On a
+3840-wide HDMI timing, split vertical (SBS) uses a 3840-wide surface even
+with the 1080p GUI. With 3840x2160 output DRM scales the 1080 lines vertically.
+A 1920-wide HDMI mode still limits SBS to 960 pixels per eye. Select a
+3840-wide timing at the wanted rate in the whitelist. HDR on the graphics
+layer is mapped to SDR by the test processor.
+
+## Checks on the box
+
+Use a progressive 23.976 fps SDR clip, then a full MVC clip, then a 10-bit
+HDR clip and a 50 fps clip. Enable MEMC 2D and 3D first. Test playback,
+pause/resume and several seeks. The last two clips should bypass AM9 MEMC.
+For a one-minute sample of each clip, compare these lines in kodi.log:
+
+- `AM9 MEMC` gives source and target. `AM9 input` counts direct mappings,
+  copies and import failures. Check `ADLA completed` and `fallbackFast` too.
+- `Video processor` counts distinct renderer uploads and original pictures.
+- `AML DRM mode` gives the mode and surface. For full SBS expect at least
+  3840 pixels of width on both, with the projector set to SBS.
+- With debug logging, `AML DRM scanout` measures vblank frequency if the
+  driver provides sequence timestamps. Zero means unavailable. Accepted
+  flips also include GUI redraws and do not prove unique frames on the panel.
+- `going on in software` should only appear for an actual decoder failure.
+
 
 If red and blue are swapped with 10 bit or 4K video:
 `echo 0 > /sys/module/aml_media/parameters/am9_cb_first`

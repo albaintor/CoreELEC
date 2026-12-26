@@ -1,0 +1,395 @@
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.cpp
+index dd9479e..d3150bd 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.cpp
+@@ -128,16 +128,26 @@ void CDVDVideoCodecAmlogicProcessed::Reset()
+ {
+   if (CDVDVideoCodec* decoder = GetDecoder())
+     decoder->Reset();
+-  m_packets = 0;
+-  m_refused = false;
++  ResetProgress();
+   m_newestPacket = DVD_NOPTS_VALUE;
+   m_newestPicture = DVD_NOPTS_VALUE;
+ }
+ 
++void CDVDVideoCodecAmlogicProcessed::ResetProgress()
++{
++  m_checked = false;
++  m_delivered = false;
++  m_lastPicture = Clock::now();
++  m_packets = 0;
++  m_refused = false;
++}
++
+ void CDVDVideoCodecAmlogicProcessed::Reopen()
+ {
+   if (!m_fallBack)
+   {
++    ResetProgress();
++    m_newestPacket = m_newestPicture = DVD_NOPTS_VALUE;
+     if (CDVDVideoCodec* decoder = GetDecoder())
+       decoder->Reopen();
+     return;
+@@ -155,6 +165,12 @@ void CDVDVideoCodecAmlogicProcessed::Reopen()
+ 
+ void CDVDVideoCodecAmlogicProcessed::SetSpeed(int speed)
+ {
++  if (speed != m_speed)
++  {
++    m_packets = 0;
++    m_refused = false;
++    m_lastPicture = Clock::now();
++  }
+   m_speed = speed;
+   if (CDVDVideoCodec* decoder = GetDecoder())
+     decoder->SetSpeed(speed);
+@@ -202,8 +218,7 @@ bool CDVDVideoCodecAmlogicProcessed::AddData(const DemuxPacket& packet)
+   m_refused = !accepted;
+   if (accepted)
+   {
+-    if (!m_delivered)
+-      ++m_packets;
++    ++m_packets;
+     if (packet.pts != DVD_NOPTS_VALUE)
+       m_newestPacket =
+           m_newestPacket == DVD_NOPTS_VALUE ? packet.pts : std::max(m_newestPacket, packet.pts);
+@@ -240,6 +255,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogicProcessed::GetHardwarePicture(Vide
+   if (ret == VC_PICTURE)
+   {
+     m_delivered = true;
++    m_packets = 0;
++    m_refused = false;
+     if (!m_checked && m_replaceable && !(picture->iFlags & DVP_FLAG_DROPPED))
+     {
+       m_checked = true;
+@@ -261,12 +278,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogicProcessed::GetHardwarePicture(Vide
+ 
+   if (ret == VC_ERROR)
+     return FallBack("the hardware decoder returned an error");
+-  if (!m_delivered && (m_packets > 0 || m_refused))
++  // Count packets since the last picture, including after a seek. A pause, a
++  // drain or a short input queue is not evidence that the hardware stalled.
++  if ((m_packets > 0 || m_refused) && m_speed == DVD_PLAYSPEED_NORMAL &&
++      !(m_control & DVD_CODEC_CTRL_DRAIN))
+   {
+-    if (ret == VC_FLUSHED ||
+-        (m_mvc &&
+-         (ret == VC_EOF || ((m_refused || m_packets >= m_hints.fpsrate / m_hints.fpsscale) &&
+-                            Clock::now() - m_lastPicture > SILENT_TIME))))
++    const bool fed = m_refused || m_packets >= m_hints.fpsrate / m_hints.fpsscale;
++    const bool stalled = fed && Clock::now() - m_lastPicture > SILENT_TIME;
++    if (ret == VC_FLUSHED || (m_mvc && !m_delivered && ret == VC_EOF) || stalled)
+       return FallBack("the hardware decoder stays silent");
+     if (m_mvc && ret == VC_BUFFER && m_packets >= SILENT_PACKETS)
+       return VC_NONE;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.h
+index 2ca3eaf..bda54d4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogicProcessed.h
+@@ -49,6 +49,7 @@ private:
+   using Clock = std::chrono::steady_clock;
+ 
+   CDVDVideoCodec* GetDecoder() const;
++  void ResetProgress();
+   bool OpenSoftware();
+   VCReturn GetHardwarePicture(VideoPicture* picture);
+   VCReturn GetSoftwarePairs(VideoPicture* picture);
+@@ -73,7 +74,7 @@ private:
+ 
+   bool m_delivered{false}; //!< at least one picture
+   bool m_checked{false}; //!< that it can be converted
+-  int m_packets{0}; //!< accepted before the first picture
++  int m_packets{0}; //!< accepted since the last picture
+   bool m_refused{false}; //!< the last packet
+   Clock::time_point m_lastPicture; //!< or the first packet
+   double m_newestPacket;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.cpp
+index a415054..f4f106b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.cpp
+@@ -19,6 +19,8 @@
+ #include "settings/lib/Setting.h"
+ #include "utils/EGLFence.h"
+ #include "utils/GLUtils.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ #if defined(HAS_LIBAMCODEC)
+ #include "windowing/amlogic/WinSystemAmlogicGLESContext.h"
+@@ -128,6 +130,8 @@ bool CRendererVideoProcessorGLES::Configure(const VideoPicture& picture,
+     return false;
+ 
+   m_processor = buffer->processor;
++  m_sampleStart = {};
++  m_drawn = m_originals = 0;
+   const VIDEO_PROCESSOR_STREAM& stream = m_processor->GetStream();
+   m_planar = stream.layout == VIDEO_PROCESSOR_LAYOUT_PLANAR;
+   m_textureBits = m_planar ? static_cast<int>(stream.bit_depth) : 8;
+@@ -231,6 +235,24 @@ bool CRendererVideoProcessorGLES::UploadTexture(int index)
+   buf.m_srcTextureBits = rendered ? 8 : m_textureBits;
+   buf.loaded = true;
+   m_renderedIndex = index;
++  // Count each video output once, even when both eyes are drawn.
++  const auto now = std::chrono::steady_clock::now();
++  if (!m_drawn)
++    m_sampleStart = now;
++  const double seconds = std::chrono::duration<double>(now - m_sampleStart).count();
++  if (seconds >= 5.0)
++  {
++    CLog::Log(LOGINFO,
++              "Video processor source={:.3f} target={:.3f} mode={:.3f} draws/s={:.2f} originals={}",
++              m_processor->GetStream().fps, m_processor->GetOutput().fps,
++              CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS(), m_drawn / seconds,
++              m_originals);
++    m_sampleStart = now;
++    m_drawn = m_originals = 0;
++  }
++  ++m_drawn;
++  if (!rendered)
++    ++m_originals;
+   return true;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.h
+index 2e330b2..6971cb3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVideoProcessorGLES.h
+@@ -12,6 +12,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <memory>
+ 
+@@ -67,6 +68,9 @@ private:
+   std::shared_ptr<CAddonVideoProcessor> m_processor;
+   bool m_planar{true};
+   int m_textureBits{8}; //!< depth of source textures that need scaling, otherwise 8
++  std::chrono::steady_clock::time_point m_sampleStart{};
++  unsigned int m_drawn{0};
++  unsigned int m_originals{0};
+   int m_renderedIndex{-1}; //!< the add-on only keeps the textures of its latest picture
+ 
+   std::array<Upload, 2> m_uploads; //!< the current and the next picture of a software decoder
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index 409a2e3..a61cf20 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -31,6 +31,26 @@
+ 
+ using KODI::UTILS::COLOR::Color;
+ 
++#if defined(HAS_LIBAMCODEC)
++namespace
++{
++// Keep the two 1920-wide eyes on a 3840-wide timing. DRM can scale the
++// 1080 lines vertically without allocating a full 2160-line GUI surface.
++bool ExpandSbs(RESOLUTION_INFO& info, RenderStereoMode mode)
++{
++  if (mode != RenderStereoMode::SPLIT_VERTICAL || info.iScreenWidth != 3840 ||
++      info.iWidth != 1920 || info.iBlanking != 0)
++    return false;
++
++  info.iWidth *= 2;
++  info.Overscan.left *= 2;
++  info.Overscan.right *= 2;
++  info.fPixelRatio *= 0.5f;
++  return true;
++}
++} // namespace
++#endif
++
+ CGraphicContext::CGraphicContext() = default;
+ CGraphicContext::~CGraphicContext() = default;
+ 
+@@ -461,6 +481,9 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdat
+ 
+   UpdateInternalStateWithResolution(res);
+   RESOLUTION_INFO info_org  = CDisplaySettings::GetInstance().GetResolutionInfo(res);
++#if defined(HAS_LIBAMCODEC)
++  ExpandSbs(info_org, m_appliedStereoMode);
++#endif
+   const RenderStereoMode stereo_mode = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
+ 
+   if (stereo_mode == RenderStereoMode::HARDWAREBASED)
+@@ -549,6 +572,9 @@ void CGraphicContext::ApplyVideoResolution(RESOLUTION res)
+ 
+   // update anyone that relies on sizing information
+   RESOLUTION_INFO info_org  = CDisplaySettings::GetInstance().GetResolutionInfo(res);
++#if defined(HAS_LIBAMCODEC)
++  ExpandSbs(info_org, m_appliedStereoMode);
++#endif
+   CServiceBroker::GetInputManager().SetMouseResolution(info_org.iWidth, info_org.iHeight, 1, 1);
+ 
+   // Only the windowing system calls this, and the mode it reports is already
+@@ -641,6 +667,9 @@ void CGraphicContext::ApplyStateBlock()
+ const RESOLUTION_INFO CGraphicContext::GetResInfo(RESOLUTION res) const
+ {
+   RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(res);
++#if defined(HAS_LIBAMCODEC)
++  ExpandSbs(info, m_appliedStereoMode);
++#endif
+ 
+   if (m_appliedStereoMode == RenderStereoMode::SPLIT_HORIZONTAL)
+   {
+@@ -691,6 +720,15 @@ void CGraphicContext::SetResInfo(RESOLUTION res, const RESOLUTION_INFO& info)
+     curr.Overscan.left   = info.Overscan.left   * 2;
+     curr.Overscan.right  = info.Overscan.right  * 2 + info.iBlanking;
+     curr.fPixelRatio /= 2.0f;
++#if defined(HAS_LIBAMCODEC)
++    RESOLUTION_INFO scaled = curr;
++    if (ExpandSbs(scaled, m_appliedStereoMode))
++    {
++      curr.Overscan.left /= 2;
++      curr.Overscan.right /= 2;
++      curr.fPixelRatio *= 2.0f;
++    }
++#endif
+   }
+ 
+   if (m_appliedStereoMode == RenderStereoMode::SPLIT_HORIZONTAL)
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+index d8049cc..ecb2fe8 100644
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -97,6 +97,7 @@ RESOLUTION CResolutionUtils::ChooseProcessedResolution(float fps, int width, int
+ 
+   RESOLUTION best = RES_INVALID;
+   int bestHeight = 0;
++  int bestWidth = 0;
+   for (const RESOLUTION candidate : candidates)
+   {
+     if (candidate < RES_DESKTOP)
+@@ -104,7 +105,8 @@ RESOLUTION CResolutionUtils::ChooseProcessedResolution(float fps, int width, int
+     const RESOLUTION_INFO info = display.GetResolutionInfo(candidate);
+     if (!(info.dwFlags & D3DPRESENTFLAG_PROGRESSIVE) || (info.dwFlags & D3DPRESENTFLAG_MODEMASK) ||
+         !MathUtils::FloatEquals(info.fRefreshRate, fps, 0.01f) || info.iScreenWidth < 1920 ||
+-        info.iScreenWidth > 3840 || info.iScreenHeight < 1080 || info.iScreenHeight <= bestHeight)
++        info.iScreenWidth > 3840 || info.iScreenHeight < 1080 || info.iScreenHeight < bestHeight ||
++        (info.iScreenHeight == bestHeight && info.iScreenWidth <= bestWidth))
+       continue;
+     if (!whitelist.empty() &&
+         std::ranges::none_of(whitelist,
+@@ -113,6 +115,7 @@ RESOLUTION CResolutionUtils::ChooseProcessedResolution(float fps, int width, int
+       continue;
+     best = candidate;
+     bestHeight = info.iScreenHeight;
++    bestWidth = info.iScreenWidth;
+   }
+   if (best == RES_INVALID)
+     return ChooseBestResolution(fps, width, height, is3D);
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index b21851e..c907ddb 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -502,6 +502,8 @@ std::string CAMLDRMUtils::aml_get_drmDevice_mode()
+     return mode;
+   }
+ 
++  if (!m_crtc)
++    return {};
+   mode = static_cast<std::string>(m_crtc->mode.name);
+ 
+   CLog::Log(LOGDEBUG, "CAMLDRMUtils::{} - current mode: {}", __FUNCTION__, mode);
+@@ -539,6 +541,9 @@ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::strin
+   const bool _hotplug_mode_switch = hotplug_mode_switch && m_connector && m_connector->count_modes > 1;
+   const bool _force_mode_switch = force_mode_switch || _hotplug_mode_switch;
+ 
++  m_flipStart = {};
++  m_sequenceNs = 0;
++  m_commits = m_rejected = 0;
+   m_width = res.iWidth;
+   m_height = res.iHeight;
+   m_ScreenWidth = res.iScreenWidth;
+@@ -994,7 +999,34 @@ void CAMLDRMUtils::FlipPage(uint32_t fb_id)
+   }
+ 
+   if (drmModeAtomicCommit(m_fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL))
++  {
++    ++m_rejected;
+     CLog::Log(LOGDEBUG, "CAMLDRMUtils::{} - failed to make drmDevice atomic commit", __FUNCTION__);
++  }
++  else
++    ++m_commits;
++
++  // Measure scanout independently of the add-on and Kodi's requested rate.
++  // An accepted nonblocking flip is not proof that a distinct picture was shown.
++  const auto now = std::chrono::steady_clock::now();
++  if (now - m_flipStart >= std::chrono::seconds(5))
++  {
++    uint64_t sequence = 0, ns = 0;
++    const bool valid = drmCrtcGetSequence(m_fd, m_crtc->crtc_id, &sequence, &ns) == 0;
++    if (m_flipStart != std::chrono::steady_clock::time_point{})
++    {
++      const double elapsed = std::chrono::duration<double>(now - m_flipStart).count();
++      const double hz = valid && m_sequenceNs && ns > m_sequenceNs && sequence > m_sequence
++                            ? 1e9 * (sequence - m_sequence) / (ns - m_sequenceNs)
++                            : 0.0;
++      CLog::Log(LOGDEBUG, "AML DRM scanout={:.3f} Hz (0 unavailable) flips/s={:.2f} rejected={}",
++                hz, m_commits / elapsed, m_rejected);
++    }
++    m_flipStart = now;
++    m_sequence = sequence;
++    m_sequenceNs = valid ? ns : 0;
++    m_commits = m_rejected = 0;
++  }
+ 
+   if (m_inFenceFd != -1)
+   {
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 0192c51..44a6209 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -9,6 +9,7 @@
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ #include <atomic>
++#include <chrono>
+ #include <memory>
+ #include <unistd.h>
+ #include <utility>
+@@ -148,6 +149,11 @@ private:
+ 
+   int m_inFenceFd{-1};
+   int m_outFenceFd{-1};
++  std::chrono::steady_clock::time_point m_flipStart{};
++  uint64_t m_sequence{0};
++  uint64_t m_sequenceNs{0};
++  unsigned int m_commits{0};
++  unsigned int m_rejected{0};
+ };
+ 
+ class CAMLDisplay
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index bb56476..01266d2 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -156,6 +156,12 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+     return false;
+   }
+ 
++  // The mode parser knows the GUI preference, not the live GBM surface.
++  if (m_bWindowCreated)
++  {
++    current_resolution.iWidth = m_nWidth;
++    current_resolution.iHeight = m_nHeight;
++  }
+   const std::string new_hdrStr = CStreamDetails::HdrTypeToString(hdrType);
+   const std::string old_hdrStr = CStreamDetails::HdrTypeToString(m_hdrType);
+   CLog::Log(LOGDEBUG,
+@@ -307,6 +313,13 @@ bool CWinSystemAmlogicGLESContext::SetFullScreen(bool fullScreen, RESOLUTION_INF
+     return false;
+ 
+   CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
++  RESOLUTION_INFO applied{};
++  if (m_amlDisplay->aml_get_native_resolution(&applied))
++    CLog::Log(LOGINFO, "AML DRM mode {}x{} at {:.3f} Hz, surface {}x{}, requested {:.3f} Hz",
++              applied.iScreenWidth, applied.iScreenHeight, applied.fRefreshRate,
++              m_nWidth, m_nHeight, res.fRefreshRate);
++  else
++    CLog::Log(LOGWARNING, "AML DRM mode readback failed");
+   return true;
+ }
+ 
