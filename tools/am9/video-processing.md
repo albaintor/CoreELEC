@@ -11,7 +11,8 @@ on top of CoreELEC is small and does not depend on an add-on:
 
 Everything else is in the add-ons, which are built and installed separately.
 The branch `am9-video-processing-test-lean` has the previous interface (ABI 3),
-with MVC. Both can be kept and updated side by side.
+with top and bottom 3D and a software decoder for MVC. Both can be kept and
+updated side by side.
 
 ```sh
 export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
@@ -23,7 +24,8 @@ find build.* -name '*-linux-aarch64.zip'
 This makes two ZIP files, to install from Kodi with Add-ons > Install from zip
 file:
 
-- `video.processing.am9`: motion interpolation of 2D video, 8 bit up to 1080p.
+- `video.processing.am9`: motion interpolation of 2D, side by side and MVC
+  video, 8 bit up to 1080p.
 - `videoprocessor.test`: copy, blended interpolation, upscaling and tone
   mapping of any format, to see whether the pictures arrive.
 
@@ -37,10 +39,14 @@ contains the vendor runtime of the neural engine.
 |---|---|---|
 | 8 bit up to 1080p, H.264, HEVC, MPEG-2, VC-1 | three planes, 8 bit | GE2D |
 | 10 bit, HDR10, HLG, larger than 1080p, VP9, AV1 | NV12 or P010 | VICP |
-| interlaced, MVC and MV-HEVC, Dolby Vision, protected | not given, shown as usual | |
+| MVC, when the display reports 3D support | three planes, 8 bit, the views side by side | GE2D |
+| interlaced, MV-HEVC, Dolby Vision, protected | not given, shown as usual | |
 
 A stream that an add-on refuses is shown by the video layer as usual. The same
 goes for streams that the video layer converts, from SDR to HDR for example.
+
+An add-on gets MVC as side by side 3D, which is also how it is sent to the
+display. Without an add-on for it, MVC is shown with frame packing as usual.
 
 The output of an add-on is drawn on the graphics layer: it has the size of the
 interface of Kodi, 1080p unless the interface is set to 4K, and HDR is mapped
