@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 PKG_NAME="kodi-video-processing-dtm"
-PKG_VERSION="730826e"
-PKG_SHA256=""
+PKG_VERSION="730826eaadea4a57ee3e089d439847268b10c5bc"
+PKG_SHA256="02590129460f5424b4d0142c897e95dbc3db85545c12817054664991f8cb1e66"
 PKG_ARCH="aarch64"
 PKG_LICENSE="GPL-2.0-or-later AND LGPL-2.1-or-later"
 PKG_SITE="https://github.com/albaintor/kodi-video-processing-dtm"
