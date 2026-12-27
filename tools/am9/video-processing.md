@@ -69,11 +69,9 @@ Twice the rate of a film needs a 48 Hz mode of the display, refresh rate
 adjustment, and the mode in the whitelist if there is one. The largest mode is
 preferred. Otherwise the add-on uses 60 Hz and says so.
 
-The graphics layer follows the GUI size, with one exception. On a
-3840-wide HDMI timing, split vertical (SBS) uses a 3840-wide surface even
-with the 1080p GUI. With 3840x2160 output DRM scales the 1080 lines vertically.
-A 1920-wide HDMI mode still limits SBS to 960 pixels per eye. Select a
-3840-wide timing at the wanted rate in the whitelist. HDR on the graphics
+The graphics layer has the size of the GUI, 1080p unless the GUI is set to 4K, also
+for side by side 3D: each view gets half of the width. A wider surface may leave the
+MVC decoder too little memory bandwidth. HDR on the graphics
 layer is mapped to SDR by the test processor.
 
 ## Checks on the box
@@ -86,8 +84,10 @@ For a one-minute sample of each clip, compare these lines in kodi.log:
 - `AM9 MEMC` gives source and target. `AM9 input` counts direct mappings,
   copies and import failures. Check `ADLA completed` and `fallbackFast` too.
 - `Video processor` counts distinct renderer uploads and original pictures.
-- `AML DRM mode` gives the mode and surface. For full SBS expect at least
-  3840 pixels of width on both, with the projector set to SBS.
+- `AML DRM mode` gives the mode and surface: 3840x2160 with 1920x1080 for a
+  1080p GUI, with the projector set to SBS for 3D.
+- `3D: skipped` tells every 240 pairs how long the decoder takes for one. It keeps
+  up below about 50 ms.
 - With debug logging, `AML DRM scanout` measures vblank frequency if the
   driver provides sequence timestamps. Zero means unavailable. Accepted
   flips also include GUI redraws and do not prove unique frames on the panel.
