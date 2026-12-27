@@ -156,6 +156,9 @@ For a one-minute sample of each clip, compare these lines in kodi.log:
   driver provides sequence timestamps. Zero means unavailable. Accepted
   flips also include GUI redraws and do not prove unique frames on the panel.
 - `going on in software` should only appear for an actual decoder failure.
+- `importing planes as packed` is normal with the first 10 bit or 4K video, after
+  an error or two of `CEGLImage`: the Mali driver only takes these pictures as
+  plain bytes, which Kodi unpacks on the GPU.
 
 
 If red and blue are swapped with 10 bit or 4K video:
