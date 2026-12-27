@@ -79,10 +79,18 @@ preferred. Otherwise the add-on uses 60 Hz and says so.
 
 For hardware MVC with interpolation, Kodi keeps source pairs in a six-slot queue
 and samples them at the display refresh, instead of queuing synthetic frames.
-On 3840-wide HDMI modes in SBS, Kodi keeps a 3840x1080 graphics surface when the
-GUI was 1920x1080. The optional marker `/storage/.config/am9-half-sbs` restores
-the smaller graphics surface for bandwidth comparisons; stop and restart
-playback after changing it. The output timing itself is unchanged.
+The normal GUI surface is the default until 3840x1080 scanout is verified on
+hardware. On 3840-wide HDMI timings in SBS, the experimental marker
+`/storage/.config/am9-full-sbs` requests a 3840x1080 graphics surface when
+the GUI was 1920x1080. `/storage/.config/am9-half-sbs` overrides it.
+Stop and restart playback after changing these markers.
+
+AM9 normally reuses Kodi's already imported planar textures for full-width MVC.
+To isolate artifacts, `/storage/.config/am9-original-frames` bypasses synthesis
+but leaves the Kodi processor, converted decoder buffers and display path active.
+`/storage/.config/am9-no-host-textures` restores the separate module EGL import;
+`/storage/.config/am9-dmabuf-no-egl` instead tests the module's CPU-upload path.
+Stop/restart the film after each change and remove the marker after its test.
 
 The graphics layer only shows SDR. Add-ons are told so (`hdr` of the display is
 false), with the luminances that the display reports for HDR. Those with PQ output
@@ -101,7 +109,9 @@ For a one-minute sample of each clip, compare these lines in kodi.log:
   copies and import failures. Check `ADLA completed` and `fallbackFast` too.
 - `Video processor` counts distinct renderer uploads and original pictures.
   `Video processor display clock` reports held endpoints, obsolete source pairs
-  and the queue depth. `Video processor display-clocked MVC` confirms activation.
+  and the queue depth. `Video processor cadence` and
+  `Video processor display-clocked MVC` confirm activation.
+  `AM9 MVC using Kodi's planar GLES textures` confirms single-import rendering.
 - `AML DRM mode` gives the mode and surface: for Full SBS, check a 3840-wide
   surface in a 3840-wide HDMI mode with the projector set to SBS for 3D.
 - `3D: skipped` tells every 240 pairs how long the decoder takes for one. It keeps
