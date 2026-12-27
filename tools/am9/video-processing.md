@@ -18,10 +18,11 @@ with the same features. Both can be kept and updated side by side.
 export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
 make image
 ./scripts/build_mt am9-video-processing
+./scripts/build_mt kodi-video-processing-dtm
 find build.* -name '*-linux-aarch64.zip'
 ```
 
-This makes two ZIP files, to install from Kodi with Add-ons > Install from zip
+This makes three ZIP files, to install from Kodi with Add-ons > Install from zip
 file:
 
 - `video.processing.am9`: motion interpolation of 2D, side by side, top and
@@ -29,6 +30,10 @@ file:
   PQ and HLG are excluded even when converted to 8 bits.
 - `videoprocessor.test`: copy, blended interpolation, upscaling and tone
   mapping of any format, to see whether the pictures arrive.
+- `videoprocessor.dtm`: dynamic tone mapping of HDR10 and HLG video, from
+  [its own repository](https://github.com/albaintor/kodi-video-processing-dtm). The
+  output is SDR on the AM9. Set the luminance of the projector or the display in its
+  settings: lower is brighter.
 
 Choose the quality in the settings of the add-on. Every add-on that is enabled is
 asked for each video, and all that accept it process it one after another: the
@@ -41,7 +46,7 @@ which one comes first, and a change applies to the next video. Two rules:
 - Each add-on costs GPU time. Disable `videoprocessor.test` when it is not needed,
   as it accepts any video in most modes.
 
-Both ZIP files must be installed again after an update of the image that changes
+The ZIP files must be installed again after an update of the image that changes
 the interface. Kodi refuses the ones for another version, so it does not start
 them by mistake. The current version is 1.1.0. Do not redistribute the first ZIP: it
 contains the vendor runtime of the neural engine.
@@ -66,7 +71,7 @@ make image
 ./scripts/build_mt am9-video-processing
 ```
 
-Do not edit an installed add-on's declared API version: its binary interface
+The same goes for `kodi-video-processing-dtm`. Do not edit an installed add-on's declared API version: its binary interface
 may be different. The Kodi package now checks that the installed system add-on
 manifest matches the source headers and includes the Kodi commit in the image.
 The AM9 package checks that the installed SDK headers match this pinned source.
@@ -155,6 +160,8 @@ For a one-minute sample of each clip, compare these lines in kodi.log:
 - With debug logging, `AML DRM scanout` measures vblank frequency if the
   driver provides sequence timestamps. Zero means unavailable. Accepted
   flips also include GUI redraws and do not prove unique frames on the panel.
+- `scene:` and `measure` of the tone mapping give the brightness that it found, and
+  the time that it takes for a picture. A film has 41.7 ms for each.
 - `going on in software` should only appear for an actual decoder failure.
 - `importing planes as packed` is normal with the first 10 bit or 4K video, after
   an error or two of `CEGLImage`: the Mali driver only takes these pictures as
@@ -167,7 +174,7 @@ If red and blue are swapped with 10 bit or 4K video:
 ## Follow a new CoreELEC version
 
 `tools/am9/update.sh` rebases this branch on CoreELEC and its Kodi branch on the
-Kodi version that CoreELEC selects, then pins Kodi and the last add-on commit.
+Kodi version that CoreELEC selects, then pins Kodi and the last commit of the add-ons.
 Without option it stays local, `--push` publishes both branches. After a change
 in Kodi or in the add-on alone, `--pin` updates the pins.
 

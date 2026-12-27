@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Move this branch and its Kodi branch to the current CoreELEC, then pin Kodi
-# and the add-on. Nothing is pushed without --push.
+# and the add-ons. Nothing is pushed without --push.
 #
 #   tools/am9/update.sh          rebase and pin locally
 #   tools/am9/update.sh --pin    only pin the latest Kodi and add-on commits
@@ -17,6 +17,9 @@ KODI_ARCHIVE="${KODI_ARCHIVE:-https://github.com/albaintor/xbmc-corelec/archive}
 ADDON_URL="${ADDON_URL:-https://github.com/albaintor/kodi-video-processing-am9.git}"
 ADDON_BRANCH="${ADDON_BRANCH:-kodi-api}"
 ADDON_ARCHIVE="${ADDON_ARCHIVE:-https://github.com/albaintor/kodi-video-processing-am9/archive}"
+DTM_URL="${DTM_URL:-https://github.com/albaintor/kodi-video-processing-dtm.git}"
+DTM_BRANCH="${DTM_BRANCH:-main}"
+DTM_ARCHIVE="${DTM_ARCHIVE:-https://github.com/albaintor/kodi-video-processing-dtm/archive}"
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -33,6 +36,7 @@ cd "$(git rev-parse --show-toplevel)"
 KODI_DIR="${KODI_DIR:-$PWD/../xbmc-corelec}"
 KODI_MK=projects/Amlogic-ce/packages/mediacenter/kodi/package.mk
 ADDON_MK=projects/Amlogic-ce/packages/mediacenter/am9-video-processing/package.mk
+DTM_MK=projects/Amlogic-ce/packages/mediacenter/kodi-video-processing-dtm/package.mk
 branch=$(git symbolic-ref --short HEAD) || die "check out the branch to update"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "commit or stash your changes first"
 
@@ -112,10 +116,13 @@ fi
 addon=$(git ls-remote "$ADDON_URL" "refs/heads/$ADDON_BRANCH" | cut -f1)
 [ -n "$addon" ] || die "$ADDON_BRANCH not found"
 pin "$ADDON_MK" "$addon" "$ADDON_ARCHIVE"
-git diff --quiet || git commit -q -a -m "am9: pin Kodi and the video processing add-on"
+dtm=$(git ls-remote "$DTM_URL" "refs/heads/$DTM_BRANCH" | cut -f1)
+[ -n "$dtm" ] || die "$DTM_BRANCH of the tone mapping add-on not found"
+pin "$DTM_MK" "$dtm" "$DTM_ARCHIVE"
+git diff --quiet || git commit -q -a -m "am9: pin Kodi and the video processing add-ons"
 
 if [ "$push" = yes ]; then
   git push -q "--force-with-lease=$branch:$ce_remote" origin "HEAD:refs/heads/$branch"
   echo "Pushed $branch and $KODI_BRANCH"
 fi
-echo "Rebuild with: ./scripts/clean kodi && make image && ./scripts/build_mt am9-video-processing"
+echo "Rebuild with: ./scripts/clean kodi && make image && ./scripts/build_mt am9-video-processing && ./scripts/build_mt kodi-video-processing-dtm"
