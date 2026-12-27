@@ -1,0 +1,46 @@
+From: CoreELEC contributors
+Subject: [PATCH] amlvideo: end the DMA mapping after each MVC GE2D capture
+
+diff --git a/drivers/media/video_processor/video_dev/am9_picture.h b/drivers/media/video_processor/video_dev/am9_picture.h
+--- a/drivers/media/video_processor/video_dev/am9_picture.h
++++ b/drivers/media/video_processor/video_dev/am9_picture.h
+@@ -112,7 +112,7 @@
+ 		s->attachment = NULL;
+ 		goto fail;
+ 	}
+-	/* It stays mapped: only a reader pays for cache maintenance, with DMA_BUF_IOCTL_SYNC */
++	/* MVC releases this mapping after each GE2D write. */
+ 	s->sgt = dma_buf_map_attachment(s->attachment, DMA_FROM_DEVICE);
+ 	if (IS_ERR_OR_NULL(s->sgt)) {
+ 		s->sgt = NULL;
+@@ -279,8 +279,30 @@
+ 	*slot = am9_picture_slot_get(p, size);
+ 	if (IS_ERR(*slot))
+ 		return PTR_ERR(*slot);
++	/* MVC uses cached GE2D destinations. Finish the DMA_FROM_DEVICE
++	 * mapping after each write, before the CPU or GPU imports the picture.
++	 * The VICP path can retain its mapping.
++	 */
++	if (!(*slot)->sgt) {
++		(*slot)->sgt = dma_buf_map_attachment((*slot)->attachment, DMA_FROM_DEVICE);
++		if (IS_ERR_OR_NULL((*slot)->sgt)) {
++			(*slot)->sgt = NULL;
++			return -EIO;
++		}
++	}
++	if ((*slot)->sgt->orig_nents != 1 || (*slot)->sgt->nents != 1 ||
++	    sg_dma_len((*slot)->sgt->sgl) < size ||
++	    sg_dma_address((*slot)->sgt->sgl) != sg_phys((*slot)->sgt->sgl)) {
++		dma_buf_unmap_attachment((*slot)->attachment, (*slot)->sgt, DMA_FROM_DEVICE);
++		(*slot)->sgt = NULL;
++		return -EIO;
++	}
+ 	ret = planar ? am9_picture_ge2d(p, vf, pic, sg_phys((*slot)->sgt->sgl)) :
+ 		       am9_picture_vicp(p, vf, pic, sg_phys((*slot)->sgt->sgl));
++	if (mvc) {
++		dma_buf_unmap_attachment((*slot)->attachment, (*slot)->sgt, DMA_FROM_DEVICE);
++		(*slot)->sgt = NULL;
++	}
+ 	if (ret)
+ 		pr_warn_ratelimited("am9: conversion failed (%d) type %x %ux%u\n", ret, vf->type,
+ 				    width, height);
