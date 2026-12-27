@@ -13,6 +13,15 @@ PKG_BUILD_FLAGS="+speed"
 PKG_LONGDESC="Video processor add-ons for the interface proposed to Kodi, as ZIP files"
 
 pre_configure_target() {
+  # The host SDK and the target Kodi are built from the same pinned source.
+  # Fail on a stale sysroot instead of generating an incompatible binary ZIP.
+  local sdk_source="$(get_build_dir kodi)/xbmc/addons/kodi-dev-kit/include/kodi"
+  local sdk_installed="${SYSROOT_PREFIX}/usr/include/kodi" header
+  for header in versions.h c-api/addon-instance/video_processor.h addon-instance/VideoProcessor.h; do
+    cmp -s "${sdk_source}/${header}" "${sdk_installed}/${header}" ||
+      die "Kodi SDK mismatch for ${header}: clean kodi and am9-video-processing, rebuild the image, then the ZIP."
+  done
+
   # Local test ZIP only; this recipe is deliberately not in the image.
   local assets="${PKG_BUILD}/.test-assets"
   python3 "${PKG_BUILD}/tools/prepare-test-assets.py" "${assets}"

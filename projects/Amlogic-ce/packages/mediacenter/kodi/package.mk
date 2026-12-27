@@ -347,7 +347,28 @@ post_make_target() {
   done
 }
 
+# An add-on is loaded in the Kodi process. Do not ship an image whose
+# advertised binary API differs from the headers the executable was built with.
+verify_video_processor_manifest() {
+  local manifest="${INSTALL}/usr/share/kodi/addons/kodi.binary.instance.videoprocessor/addon.xml"
+  local version="$1" minimum="$2" actual actual_minimum
+  [ -f "${manifest}" ] || die "Missing Kodi VideoProcessor API manifest: ${manifest}"
+  actual=$(xmlstarlet sel -t -v '/addon/@version' "${manifest}")
+  actual_minimum=$(xmlstarlet sel -t -v '/addon/backwards-compatibility/@abi' "${manifest}")
+  [ -n "${version}" ] && [ -n "${minimum}" ] &&
+    [ "${actual}" = "${version}" ] && [ "${actual_minimum}" = "${minimum}" ] ||
+    die "Kodi VideoProcessor API mismatch: expected ${version}/${minimum}, got ${actual}/${actual_minimum}. Clean kodi and rebuild the image."
+}
+
 post_makeinstall_target() {
+  local headers="${PKG_BUILD}/xbmc/addons/kodi-dev-kit/include/kodi/versions.h"
+  local vp_version vp_minimum
+  vp_version=$(awk '$2 == "ADDON_INSTANCE_VERSION_VIDEOPROCESSOR" {gsub(/"/,"",$3); print $3}' "${headers}")
+  vp_minimum=$(awk '$2 == "ADDON_INSTANCE_VERSION_VIDEOPROCESSOR_MIN" {gsub(/"/,"",$3); print $3}' "${headers}")
+  verify_video_processor_manifest "${vp_version}" "${vp_minimum}"
+  # Keep provenance inside the installed image, including tar-based updates.
+  printf 'kodi_commit=%s\nvideo_processor_api=%s\nvideo_processor_api_min=%s\n' \
+    "${PKG_VERSION}" "${vp_version}" "${vp_minimum}" > "${INSTALL}/usr/share/kodi/coreelec-kodi-build"
   mkdir -p ${INSTALL}/.noinstall
   mv ${INSTALL}/usr/share/kodi/addons/skin.estuary \
      ${INSTALL}/usr/share/kodi/addons/service.xbmc.versioncheck \
@@ -464,6 +485,14 @@ post_makeinstall_target() {
 }
 
 post_install() {
+  local build_info="${INSTALL}/usr/share/kodi/coreelec-kodi-build"
+  local vp_version vp_minimum
+  [ -f "${build_info}" ] &&
+    grep -Fxq "kodi_commit=${PKG_VERSION}" "${build_info}" ||
+    die "Kodi installed from a different or unverified package. Clean kodi and rebuild the image."
+  vp_version=$(sed -n 's/^video_processor_api=//p' "${build_info}")
+  vp_minimum=$(sed -n 's/^video_processor_api_min=//p' "${build_info}")
+  verify_video_processor_manifest "${vp_version}" "${vp_minimum}"
   enable_service kodi.target
   enable_service kodi-autostart.service
   enable_service kodi-cleanlogs.service

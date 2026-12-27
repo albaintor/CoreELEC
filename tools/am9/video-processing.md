@@ -46,6 +46,31 @@ the interface. Kodi refuses the ones for another version, so it does not start
 them by mistake. The current version is 1.1.0. Do not redistribute the first ZIP: it
 contains the vendor runtime of the neural engine.
 
+If Kodi reports the add-on is incompatible, compare the actual installed API
+and build provenance (the latter is present in newly built images):
+
+```sh
+cat /usr/share/kodi/coreelec-kodi-build
+cat /usr/share/kodi/addons/kodi.binary.instance.videoprocessor/addon.xml
+cat /storage/.kodi/addons/video.processing.am9/addon.xml
+```
+
+When the versions differ, rebuild both packages from the same checkout:
+
+```sh
+git pull --ff-only
+export PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64
+./scripts/clean kodi
+./scripts/clean am9-video-processing
+make image
+./scripts/build_mt am9-video-processing
+```
+
+Do not edit an installed add-on's declared API version: its binary interface
+may be different. The Kodi package now checks that the installed system add-on
+manifest matches the source headers and includes the Kodi commit in the image.
+The AM9 package checks that the installed SDK headers match this pinned source.
+
 ## What reaches an add-on
 
 | Video | Format | Converted by |
