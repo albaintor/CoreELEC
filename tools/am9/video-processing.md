@@ -104,10 +104,21 @@ preferred. Otherwise the add-on uses 60 Hz and says so.
 
 For hardware MVC with interpolation, Kodi keeps source pairs in a six-slot queue
 and samples them at the display refresh, instead of queuing synthetic frames.
-The normal GUI surface is the default until 3840x1080 scanout is verified on
-hardware. On 3840-wide HDMI timings in SBS, the experimental marker
-`/storage/.config/am9-full-sbs` requests a 3840x1080 graphics surface when
-the GUI was 1920x1080. `/storage/.config/am9-half-sbs` overrides it.
+On 3840-wide HDMI timings in SBS, Kodi draws on a surface of 3840x1080 when the
+GUI has 1920x1080, so each eye keeps its 1920 columns. The GPU and the display
+move this surface at each refresh, in the memory that the decoder uses too. Two
+things keep the decoder fast enough, measured on the S6:
+
+| surface | priority of the decoder | decoding of a pair |
+|---|---|---|
+| linear | 0 | 49 to 50 ms, half of the disposable pictures skipped |
+| linear | f | 43 to 46 ms |
+| compressed (AFBC, lossless) | f | 38.5 ms, nothing skipped |
+
+Kodi uses AFBC when the GPU driver and the display accept it (`AML surface` in
+the log). The add-on sets the priority during 3D (`the decoder goes first`).
+`/storage/.config/am9-half-sbs` goes back to the surface of the GUI and
+`/storage/.config/am9-linear-surface` to one without compression.
 Stop and restart playback after changing these markers.
 
 AM9 normally reuses Kodi's already imported planar textures for full-width MVC.
