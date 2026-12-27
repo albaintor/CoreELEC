@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 PKG_NAME="am9-video-processing"
-PKG_VERSION="14951c863e6a1f21c2313b9bb0c8af1dca92aa67"
-PKG_SHA256="e4e25f9f7a31c7aa9588a67cccdf66249a3a85db3765b019c3a4c316e8dfca1e"
+PKG_VERSION="da203656115c3fd5750b4cba0722637d92527f7a"
+PKG_SHA256="474853607851b3e654113d7941531b8ceeb5c960a317130cb38d124875e17a55"
 PKG_ARCH="aarch64"
 PKG_LICENSE="GPL-2.0-or-later AND GPL-2.0-only"
 PKG_SITE="https://github.com/albaintor/kodi-video-processing-am9"
