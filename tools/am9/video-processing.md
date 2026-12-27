@@ -10,12 +10,6 @@ on top of CoreELEC is small and does not depend on an add-on:
 - Kernel: an ioctl of `amlvideo` that converts a decoded picture to a DMA-BUF,
   with VICP or GE2D, and the ADLA driver for the neural engine.
 
-The version-specific patches in the two package recipes bring the verified
-archives to xbmc-corelec 9914021cc0532cf86dc2b2c2071890da91238856 and
-kodi-video-processing-am9 250cb75cc1821abb8e4d2c1c8975919c3e3df87c.
-They apply only to the original archive versions. A later update with
-`tools/am9/update.sh --pin` selects new archives and bypasses those patches.
-
 Everything else is in the add-ons, which are built and installed separately.
 The branch `am9-video-processing-test-lean` has the previous interface (ABI 3)
 with the same features. Both can be kept and updated side by side.
@@ -36,9 +30,11 @@ file:
 - `videoprocessor.test`: copy, blended interpolation, upscaling and tone
   mapping of any format, to see whether the pictures arrive.
 
-Choose the quality in the settings of the add-on. The only add-on that is
-enabled is used without a selection. With several, select one in Settings >
-Player > Videos > Video processing. Both ZIP files must be installed again
+Choose the quality in the settings of the add-on. Every add-on that is enabled is
+asked for each video, and the first one that accepts it processes it alone. With
+several, Settings > Player > Videos > Preferred video processing add-on says which
+one is asked first. A change applies to the next video.
+Both ZIP files must be installed again
 after an update of the image that changes the interface. Do not redistribute the first ZIP: it
 contains the vendor runtime of the neural engine.
 
