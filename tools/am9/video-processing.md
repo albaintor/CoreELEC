@@ -31,11 +31,19 @@ file:
   mapping of any format, to see whether the pictures arrive.
 
 Choose the quality in the settings of the add-on. Every add-on that is enabled is
-asked for each video, and the first one that accepts it processes it alone. With
-several, Settings > Player > Videos > Preferred video processing add-on says which
-one is asked first. A change applies to the next video.
-Both ZIP files must be installed again
-after an update of the image that changes the interface. Do not redistribute the first ZIP: it
+asked for each video, and all that accept it process it one after another: the
+second one gets the pictures that the first one has rendered. One of them can
+change the rate. Settings > Player > Videos > First video processing add-on says
+which one comes first, and a change applies to the next video. Two rules:
+
+- `video.processing.am9` has to be the first one, as it renders from the decoded
+  pictures. After another add-on it refuses the video and says so in the log.
+- Each add-on costs GPU time. Disable `videoprocessor.test` when it is not needed,
+  as it accepts any video in most modes.
+
+Both ZIP files must be installed again after an update of the image that changes
+the interface. Kodi refuses the ones for another version, so it does not start
+them by mistake. The current version is 1.1.0. Do not redistribute the first ZIP: it
 contains the vendor runtime of the neural engine.
 
 ## What reaches an add-on
@@ -47,7 +55,7 @@ contains the vendor runtime of the neural engine.
 | MVC, when the display reports 3D support | three planes, 8 bit, the views side by side | GE2D |
 | interlaced, MV-HEVC, Dolby Vision, protected | not given, shown as usual | |
 
-A stream that an add-on refuses is shown by the video layer as usual. The same
+A stream that all add-ons refuse is shown by the video layer as usual. The same
 goes for streams that the video layer converts, from SDR to HDR for example.
 
 An add-on gets MVC as side by side 3D, which is also how it is sent to the
@@ -75,7 +83,10 @@ On 3840-wide HDMI modes in SBS, Kodi keeps a 3840x1080 graphics surface when the
 GUI was 1920x1080. The optional marker `/storage/.config/am9-half-sbs` restores
 the smaller graphics surface for bandwidth comparisons; stop and restart
 playback after changing it. The output timing itself is unchanged.
-HDR on the graphics layer is mapped to SDR by the test processor.
+
+The graphics layer only shows SDR. Add-ons are told so (`hdr` of the display is
+false), with the luminances that the display reports for HDR. Those with PQ output
+get it mapped to SDR by Kodi. The test add-on maps HDR to SDR itself.
 
 ## Checks on the box
 
@@ -84,6 +95,8 @@ HDR clip and a 50 fps clip. Enable MEMC 2D and 3D first. Test playback,
 pause/resume and several seeks. The last two clips should bypass AM9 MEMC.
 For a one-minute sample of each clip, compare these lines in kodi.log:
 
+- `processes` or `does not process` after the name of each add-on, with its input and
+  output, shows the chain.
 - `AM9 MEMC` gives source and target. `AM9 input` counts direct mappings,
   copies and import failures. Check `ADLA completed` and `fallbackFast` too.
 - `Video processor` counts distinct renderer uploads and original pictures.
