@@ -133,6 +133,11 @@ but leaves the Kodi processor, converted decoder buffers and display path active
 `/storage/.config/am9-dmabuf-no-egl` instead tests the module's CPU-upload path.
 Stop/restart the film after each change and remove the marker after its test.
 
+Processed video is on the surface of the GUI, which has 1920x1080 pixels in the 4K
+modes. For all the pixels of 4K video, enable Settings > System > Display > Disable GUI
+scaling. This needs four times as much of the GPU: compare `outputs/s` or `pictures/s`
+in the log with the rate of the film.
+
 The graphics layer only shows SDR. Add-ons are told so (`hdr` of the display is
 false), with the luminances that the display reports for HDR. Those with PQ output
 get it mapped to SDR by Kodi. The test add-on maps HDR to SDR itself.
