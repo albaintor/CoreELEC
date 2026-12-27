@@ -69,10 +69,13 @@ Twice the rate of a film needs a 48 Hz mode of the display, refresh rate
 adjustment, and the mode in the whitelist if there is one. The largest mode is
 preferred. Otherwise the add-on uses 60 Hz and says so.
 
-The graphics layer has the size of the GUI, 1080p unless the GUI is set to 4K, also
-for side by side 3D: each view gets half of the width. A wider surface may leave the
-MVC decoder too little memory bandwidth. HDR on the graphics
-layer is mapped to SDR by the test processor.
+For hardware MVC with interpolation, Kodi keeps source pairs in a six-slot queue
+and samples them at the display refresh, instead of queuing synthetic frames.
+On 3840-wide HDMI modes in SBS, Kodi keeps a 3840x1080 graphics surface when the
+GUI was 1920x1080. The optional marker `/storage/.config/am9-half-sbs` restores
+the smaller graphics surface for bandwidth comparisons; stop and restart
+playback after changing it. The output timing itself is unchanged.
+HDR on the graphics layer is mapped to SDR by the test processor.
 
 ## Checks on the box
 
@@ -84,8 +87,10 @@ For a one-minute sample of each clip, compare these lines in kodi.log:
 - `AM9 MEMC` gives source and target. `AM9 input` counts direct mappings,
   copies and import failures. Check `ADLA completed` and `fallbackFast` too.
 - `Video processor` counts distinct renderer uploads and original pictures.
-- `AML DRM mode` gives the mode and surface: 3840x2160 with 1920x1080 for a
-  1080p GUI, with the projector set to SBS for 3D.
+  `Video processor display clock` reports held endpoints, obsolete source pairs
+  and the queue depth. `Video processor display-clocked MVC` confirms activation.
+- `AML DRM mode` gives the mode and surface: for Full SBS, check a 3840-wide
+  surface in a 3840-wide HDMI mode with the projector set to SBS for 3D.
 - `3D: skipped` tells every 240 pairs how long the decoder takes for one. It keeps
   up below about 50 ms.
 - With debug logging, `AML DRM scanout` measures vblank frequency if the
