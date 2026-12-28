@@ -4,8 +4,8 @@
 # Copyright (C) 2022-present Team CoreELEC (https://coreelec.tv)
 
 PKG_NAME="kodi"
-PKG_VERSION="08f2ba92e256d2d865ae69dc8a1ba32337dbb11d"
-PKG_SHA256="36a86c509da6442b06f6a4cf3596d7e13d3eaf3a047091d42a4a5a0a937b1fb0"
+PKG_VERSION="31ed0f3dfad5ddca16616bce1998941efeb13735"
+PKG_SHA256="f70380885a3f4734e0886ed434b05797c0b208b2341f5617c041693b18a7e464"
 PKG_LICENSE="GPL"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/albaintor/xbmc-corelec/archive/${PKG_VERSION}.tar.gz"
